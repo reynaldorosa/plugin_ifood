@@ -151,9 +151,15 @@ def structural_signature(page, selectors: PortalChannelSelectors, domain: str, i
         if not selector:
             structure.append({"name": name, "count": 0})
             continue
-        structure.append({"name": name, "matches": page.locator(selector).evaluate_all(
+        matches = page.locator(selector).evaluate_all(
             "els => els.map(el => ({tag: el.tagName, type: el.getAttribute('type'), role: el.getAttribute('role'), name: el.getAttribute('name'), testid: el.getAttribute('data-testid'), aria: el.getAttribute('aria-label')}))"
-        )})
+        )
+        if item_id:
+            for item in matches:
+                for attr in ("name", "testid", "aria"):
+                    if isinstance(item.get(attr), str):
+                        item[attr] = item[attr].replace(item_id, "{item_id}")
+        structure.append({"name": name, "matches": matches})
     return hashlib.sha256(json.dumps(structure, sort_keys=True).encode()).hexdigest()
 
 

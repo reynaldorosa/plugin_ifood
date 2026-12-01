@@ -266,7 +266,7 @@ def tool_update_catalog_item(
         if available_col is not None:
             values.append((available_col, "SIM" if available else "NAO"))
         changed = [(column, value) for column, value in values
-                   if str(row[column]).strip() != str(value)]
+                   if (str(row[column]).strip() if len(row) > column else "") != str(value)]
         for column, value in changed:
             if len(row) <= column:
                 row.extend([""] * (column + 1 - len(row)))
@@ -308,7 +308,7 @@ def tool_update_catalog_item(
             raise ValueError("A alteração foi registrada na planilha, mas o sincronizador não gerou resultado de cardápio.")
         return json.dumps({
             "ok": True,
-            "spreadsheet_updated": True,
+            "spreadsheet_updated": sheet_updated,
             "store_key": store_key,
             "item_id": item_id,
             "result": catalog_result,
@@ -428,7 +428,7 @@ def tool_update_store_settings(
             actor_id=str(auth_or_err), tenant_key=tenant_key, write_back=False,
             domains=domains,
         )
-        return json.dumps({"ok": True, "spreadsheet_updated": True,
+        return json.dumps({"ok": True, "spreadsheet_updated": sheet_updated,
                            "store_key": store_key, "results": result["results"]}, ensure_ascii=False)
     except Exception as exc:
         return json.dumps({"ok": False, "spreadsheet_updated": sheet_updated,

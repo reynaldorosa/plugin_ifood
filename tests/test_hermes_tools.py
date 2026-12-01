@@ -101,3 +101,60 @@ def test_manifest_and_multi_tenant_schemas_match_tools() -> None:
     for spec in TOOL_SPECS:
         if "tenant_key" in inspect.signature(spec["handler"]).parameters:
             assert spec["schema"]["parameters"]["properties"]["tenant_key"] == {"type": "string"}
+
+
+def test_update_catalog_item_handles_short_row_and_reports_spreadsheet_updated(tmp_path: Path, monkeypatch) -> None:
+    from ifood import hermes_tools
+
+    monkeypatch.setenv("IFOOD_LOJA_ENABLED", "true")
+    monkeypatch.setenv("IFOOD_LOJA_OPERATORS", "hermes-bot")
+    monkeypatch.setenv("IFOOD_LOJA_AGENT_OPERATOR_ID", "hermes-bot")
+    monkeypatch.setenv("IFOOD_LOJA_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("IFOOD_LOJA_SHEETS_ID", "sheet-1")
+    monkeypatch.setenv("IFOOD_LOJA_GOOGLE_ACCESS_TOKEN", "tok")
+
+    updates_made: list[tuple[str, list]] = []
+
+    class _FakeSheets:
+        def __init__(self, _cfg):
+            pass
+
+        def fetch_snapshot_tables(self):
+            return {
+                "Lojas": [["store_key", "channel", "merchant_id", "store_name", "execution_mode", "sync_mode", "enabled"],
+                          ["loja-1", "IFOOD", "m-1", "Padaria", "API_ONLY", "REVIEW", "SIM"]],
+                "Horarios": [["store_key", "day_of_week", "start_time", "end_time", "enabled"]],
+                # Linha mais curta que o cabeçalho (célula description omitida no fim pela API do Sheets)
+                "Cardapio": [["store_key", "item_id", "item_name", "price_brl", "available", "description"],
+                             ["loja-1", "pao-1", "Pão", "10.00", "SIM"]],
+            }
+
+        def update_cells(self, *, sheet_name: str, updates: list) -> None:
+            updates_made.append((sheet_name, updates))
+
+    class _FakeEngine:
+        def __init__(self, _cfg, storage=None):
+            pass
+
+        def process_snapshot(self, **_kwargs):
+            return {"results": [{"domain": "CATALOG", "outcome": "NO_CHANGES"}]}
+
+    monkeypatch.setattr(hermes_tools, "GoogleSheetsClient", _FakeSheets)
+    monkeypatch.setattr(hermes_tools, "SyncEngine", _FakeEngine)
+
+    # 1) Atualiza célula omitida no fim da linha sem levantar IndexError
+    res1 = json.loads(hermes_tools.tool_update_catalog_item(
+        store_key="loja-1", item_id="pao-1", description="Sem glúten",
+    ))
+    assert res1["ok"] is True, res1
+    assert res1["spreadsheet_updated"] is True
+    assert updates_made == [("Cardapio", [(2, 6, "Sem glúten")])]
+
+    # 2) Valor já idêntico na planilha => spreadsheet_updated=False
+    updates_made.clear()
+    res2 = json.loads(hermes_tools.tool_update_catalog_item(
+        store_key="loja-1", item_id="pao-1", price_cents=1000,
+    ))
+    assert res2["ok"] is True
+    assert res2["spreadsheet_updated"] is False
+    assert updates_made == []

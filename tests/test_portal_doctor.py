@@ -159,3 +159,35 @@ def test_doctor_approvals_remain_independent_per_domain(tmp_path):
     validated = validate_selectors_file(path)["IFOOD"]
     assert validated.validated_real_portal is True
     assert get_portal_selectors("IFOOD", str(path)).prep_time_input == "[name=prep]"
+
+
+def test_structural_signature_normalizes_catalog_item_id():
+    class _Locator:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def evaluate_all(self, _script):
+            return [dict(item) for item in self._payload]
+
+    class _Page:
+        def __init__(self, item_id: str):
+            self._item_id = item_id
+
+        def locator(self, selector: str):
+            if self._item_id in selector:
+                return _Locator([{"tag": "DIV", "type": None, "role": "row",
+                                  "name": f"row-{self._item_id}", "testid": f"item-{self._item_id}",
+                                  "aria": f"Produto {self._item_id}"}])
+            return _Locator([{"tag": "INPUT", "type": "text", "role": None, "name": "price", "testid": None, "aria": None}])
+
+    selectors = PortalChannelSelectors(
+        channel="IFOOD", validated_real_portal=False, notes="",
+        merchant_id_selector="[data-id]", merchant_id_attr="data-id",
+        catalog_item_row_template='[data-testid="item-{item_id}"]',
+        catalog_price_input='[name="price"]',
+        catalog_available_input='[name="available"]',
+        catalog_item_save_button='[data-testid="save"]',
+    )
+    sig_a = structural_signature(_Page("sku-101"), selectors, "CATALOG", item_id="sku-101")
+    sig_b = structural_signature(_Page("sku-202"), selectors, "CATALOG", item_id="sku-202")
+    assert sig_a == sig_b
