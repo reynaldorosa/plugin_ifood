@@ -16,6 +16,7 @@ _active_permit: ContextVar[dict[str, Any] | None] = ContextVar("ifood_write_perm
 def approved_execution(
     *, execution_id: str, merchant_id: str, channel: str,
     domain: ChangeDomain, payload: Any, actor_id: str,
+    budget_reserved: bool = False,
 ) -> Iterator[None]:
     if not execution_id or not actor_id or channel not in {
         StoreChannel.IFOOD.value,
@@ -31,6 +32,7 @@ def approved_execution(
         "payload_hash": canonical_digest(payload),
         "payload": payload,
         "actor_id": actor_id,
+        "budget_reserved": budget_reserved,
     })
     try:
         yield
@@ -50,6 +52,7 @@ def require_approved_write(
         "store_open": "STORE_STATUS",
         "catalog_price": "CATALOG",
         "catalog_availability": "CATALOG",
+        "catalog_description": "CATALOG",
         "prep_time": "PREP_TIME",
         "opening_hours": "OPENING_HOURS",
     }
@@ -57,7 +60,7 @@ def require_approved_write(
         raise PermissionError("A capacidade de escrita não corresponde à proposta aprovada.")
     if payload is not None:
         approved = permit["payload"]
-        if capability in {"catalog_price", "catalog_availability"} and isinstance(payload, dict) and isinstance(approved, list):
+        if capability in {"catalog_price", "catalog_availability", "catalog_description"} and isinstance(payload, dict) and isinstance(approved, list):
             target_id = str(payload.get("item_id") or "")
             approved_item = next(
                 (row for row in approved if isinstance(row, dict) and str(row.get("item_id") or "") == target_id),
@@ -78,6 +81,9 @@ def require_approved_write(
             elif capability == "catalog_availability":
                 if payload.get("available") != approved_item.get("available"):
                     raise PermissionError("Os valores de escrita diferem dos valores aprovados.")
+            elif capability == "catalog_description":
+                if payload.get("description") != approved_item.get("description"):
+                    raise PermissionError("Os valores de escrita diferem dos valores aprovados.")
             return
         if capability == "store_pause":
             approved = {
@@ -90,4 +96,9 @@ def require_approved_write(
             approved = {"status_action": "OPEN"}
         if canonical_digest(payload) != canonical_digest(approved):
             raise PermissionError("Os valores de escrita diferem dos valores aprovados.")
+
+
+def write_budget_reserved() -> bool:
+    permit = _active_permit.get()
+    return bool(permit and permit.get("budget_reserved"))
 

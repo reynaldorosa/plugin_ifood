@@ -192,6 +192,50 @@ class GoogleSheetsClient:
                 tables[tab] = list(vr.get("values") or [])
         return tables
 
+    def update_cell(self, *, sheet_name: str, row: int, column: int, value: Any) -> None:
+        """Atualiza uma célula específica da planilha, sem reescrever as demais colunas."""
+        self.update_cells(sheet_name=sheet_name, updates=[(row, column, value)])
+
+    def update_cells(
+        self, *, sheet_name: str, updates: list[tuple[int, int, Any]],
+    ) -> None:
+        """Atualiza um conjunto de células de uma aba em uma única chamada batch."""
+        if not sheet_name or not sheet_name.replace("_", "").isalnum():
+            raise ValueError("Nome de aba inválido para atualização.")
+        if not updates:
+            return
+
+        def a1_column(column: int) -> str:
+            if column < 1:
+                raise ValueError("Coluna inválida para atualização de célula.")
+            letters = ""
+            while column:
+                column, remainder = divmod(column - 1, 26)
+                letters = chr(65 + remainder) + letters
+            return letters
+
+        data = []
+        for row, column, value in updates:
+            if row < 2:
+                raise ValueError("Linha inválida para atualização de célula.")
+            data.append({"range": f"{sheet_name}!{a1_column(column)}{row}", "values": [[value]]})
+        spreadsheet_id = self.config.sheets_spreadsheet_id
+        if not spreadsheet_id:
+            raise ValueError("IFOOD_LOJA_SHEETS_ID não configurado.")
+        token = google_access_token(self.config, transport=self.transport)
+        with httpx.Client(
+            base_url=_SHEETS_API_BASE,
+            transport=self.transport,
+            follow_redirects=False,
+            timeout=20,
+        ) as client:
+            response = client.post(
+                f"/{spreadsheet_id}/values:batchUpdate",
+                json={"valueInputOption": "RAW", "data": data},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            response.raise_for_status()
+
     def write_sync_feedback(
         self,
         *,

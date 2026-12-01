@@ -68,7 +68,7 @@ export interface AuditEventItem {
 
 export interface SyncOverviewResponse {
   tenant_key: string;
-  portal_sessions: Record<string, Record<string, {state: string; last_error: string | null; updated_at: string | null}>>;
+  portal_sessions: Record<string, Record<string, {state: string; last_error: string | null; updated_at: string | null; expires_at: string | null; metrics: Record<string, number>}>>;
   readiness: SyncReadiness;
   snapshots: StoreSnapshotRecord[];
   proposals: SyncProposalRecord[];

@@ -190,7 +190,7 @@ function IfoodStorePage() {
     const proposals = ov?.proposals || [];
     const events = ov?.audit_events || [];
     const snaps = ov?.snapshots || [];
-    const allSessions = (ov?.portal_sessions || {});
+    const allSessions = ov?.portal_sessions || {};
     const sessions = allSessions[tenant] || (ov?.tenant_key ? allSessions[ov.tenant_key] : undefined) || Object.values(allSessions)[0] || {};
     const pending = proposals.filter((p) => p.status === 'PENDING' || p.status === 'BLOCKED');
     const uncertain = proposals.filter((p) => p.status === 'UNCERTAIN');
@@ -240,7 +240,7 @@ function IfoodStorePage() {
             hermesReact_1.React.createElement("div", { className: "ifood-header-copy" },
                 hermesReact_1.React.createElement("div", { className: "ifood-eyebrow" }, "Hermes \u00B7 opera\u00E7\u00E3o de lojas"),
                 hermesReact_1.React.createElement("h1", null, "Loja iFood / Sheets"),
-                hermesReact_1.React.createElement("p", { className: "ifood-subtitle" }, "A planilha \u00E9 o comando. A diverg\u00EAncia \u00E9 aplicada e registrada com autor \u2014 o Telegram avisa, n\u00E3o autoriza.")),
+                hermesReact_1.React.createElement("p", { className: "ifood-subtitle" }, "Altera\u00E7\u00F5es chegam pela planilha ou por pedidos \u00E0 IA. A IA executa nos canais e este painel acompanha resultados e auditoria.")),
             hermesReact_1.React.createElement("div", { className: "ifood-header-actions" },
                 tenants.length > 1 ? (hermesReact_1.React.createElement("select", { className: "ifood-select", "aria-label": "Selecionar padaria", value: tenant, onChange: (e) => {
                         setTenant(e.target.value);
@@ -370,8 +370,8 @@ function IfoodStorePage() {
                             hermesReact_1.React.createElement("td", null, ev.summary)))))))))) : null,
             tab === 'sheet' ? (hermesReact_1.React.createElement("section", { className: "ifood-stack" },
                 hermesReact_1.React.createElement("div", { className: "ifood-section-card" },
-                    hermesReact_1.React.createElement("h2", { className: "ifood-section-title" }, "Sincronizar a planilha"),
-                    hermesReact_1.React.createElement("p", { className: "ifood-muted" }, "L\u00EA a planilha (fonte da verdade), compara com o estado da loja e aplica quando a pol\u00EDtica \u00E9 AUTO_APPLY e a capacidade est\u00E1 liberada. Sem capacidade, fica registrado com o motivo."),
+                    hermesReact_1.React.createElement("h2", { className: "ifood-section-title" }, "Entradas e sincroniza\u00E7\u00E3o"),
+                    hermesReact_1.React.createElement("p", { className: "ifood-muted" }, "A planilha e os pedidos enviados \u00E0 IA iniciam altera\u00E7\u00F5es. A execu\u00E7\u00E3o usa API ou Playwright conforme a capacidade liberada; o painel registra o resultado e o motivo de qualquer bloqueio."),
                     hermesReact_1.React.createElement("div", { className: "ifood-row-actions" },
                         hermesReact_1.React.createElement("button", { type: "button", className: "ifood-btn", disabled: busy === 'sync', onClick: () => setDryRun((v) => !v) },
                             "Modo: ",
@@ -401,7 +401,7 @@ function IfoodStorePage() {
                         hermesReact_1.React.createElement("h2", { className: "ifood-section-title" }, "Apps Script (webhook assinado)"),
                         appScript ? (hermesReact_1.React.createElement("button", { type: "button", className: "ifood-btn", onClick: () => void copyScript() }, "Copiar")) : null),
                     hermesReact_1.React.createElement("pre", { className: "ifood-pre" }, appScript || 'Clique em "Carregar Apps Script" para visualizar apps_script/Code.gs')))) : null,
-            hermesReact_1.React.createElement("footer", { className: "ifood-footer" }, "A planilha \u00E9 a fonte da verdade. Mudan\u00E7as sem capacidade liberada ou bloqueadas por guardrail ficam registradas na fila para auditoria."))));
+            hermesReact_1.React.createElement("footer", { className: "ifood-footer" }, "A IA executa altera\u00E7\u00F5es autorizadas nos canais. O painel apresenta mudan\u00E7as, bloqueios e auditoria para acompanhamento."))));
 }
 
 },

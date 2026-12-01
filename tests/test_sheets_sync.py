@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -335,6 +336,7 @@ def test_google_service_account_jwt_and_sheets_roundtrip(tmp_path: Path) -> None
     ).decode("utf-8")
 
     captured: list[tuple[str, str]] = []
+    cell_updates: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured.append((request.method, str(request.url)))
@@ -354,6 +356,9 @@ def test_google_service_account_jwt_and_sheets_roundtrip(tmp_path: Path) -> None
             )
         if ":append" in str(request.url):
             return httpx.Response(200, json={"updates": {"updatedRows": 1}})
+        if ":batchUpdate" in str(request.url):
+            cell_updates.append(json.loads(request.content))
+            return httpx.Response(200, json={"totalUpdatedCells": 2})
         return httpx.Response(404)
 
     transport = httpx.MockTransport(handler)
@@ -373,7 +378,15 @@ def test_google_service_account_jwt_and_sheets_roundtrip(tmp_path: Path) -> None
     tables = client.fetch_snapshot_tables()
     assert tables["Lojas"][1] == ["loja-a"]
     client.write_sync_feedback(audit_rows=[["2026-11-19", "PULL", "loja-a", "CATALOG", "IFOOD_API", "CONFIRMED", "OK", ""]])
+    client.update_cells(sheet_name="Cardapio", updates=[(2, 2, "item-1"), (2, 4, "sem cebola")])
     assert any(":append" in url for _, url in captured)
+    assert cell_updates == [{
+        "valueInputOption": "RAW",
+        "data": [
+            {"range": "Cardapio!B2", "values": [["item-1"]]},
+            {"range": "Cardapio!D2", "values": [["sem cebola"]]},
+        ],
+    }]
 
 
 def test_sync_engine_forces_review_and_blocks_unvalidated_capabilities(tmp_path: Path) -> None:

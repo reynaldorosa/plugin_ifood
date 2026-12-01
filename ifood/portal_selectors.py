@@ -140,14 +140,19 @@ def get_portal_selectors(
     if not isinstance(entry, dict) or entry.get("channel") != key:
         raise ValueError(f"Seletores do canal {key} inválidos.")
     allowed = set(PortalChannelSelectors.__dataclass_fields__)
-    if set(entry) - allowed or type(entry.get("validated_real_portal")) is not bool:
+    if set(entry) - (allowed | {"validated_domains"}) or type(entry.get("validated_real_portal")) is not bool:
         raise ValueError(f"Campos ou homologação dos seletores de {key} inválidos.")
-    if any(not isinstance(value, str) for name, value in entry.items() if name != "validated_real_portal"):
+    if any(not isinstance(value, str) for name, value in entry.items()
+           if name not in {"validated_real_portal", "validated_domains"}):
         raise ValueError(f"Seletores de {key} devem ser textos.")
+    if "validated_domains" in entry and (not isinstance(entry["validated_domains"], list)
+            or any(not isinstance(v, str) for v in entry["validated_domains"])):
+        raise ValueError(f"validated_domains de {key} deve ser uma lista de domínios.")
     if entry.get("validated_real_portal") is True:
         from ifood.portal_doctor import validate_selectors_file
 
         mapped = validate_selectors_file(selectors_file)
         if key not in mapped:
             raise ValueError(f"Mapa homologado de {key} ausente.")
-    return PortalChannelSelectors(**entry)
+    return PortalChannelSelectors(**{name: value for name, value in entry.items()
+                                     if name != "validated_domains"})

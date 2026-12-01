@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
+import unicodedata
+from dataclasses import replace
 from typing import Any
 
 from ifood.anota_ai import (
@@ -12,6 +15,7 @@ from ifood.anota_ai import (
 )
 from ifood.client import has_ifood_api_credentials
 from ifood.config import Config
+from ifood.models import ChangeDomain
 from ifood.sheets_client import GoogleSheetsClient, is_sheets_api_configured
 from ifood.sheets_parser import parse_sheet_snapshot
 from ifood.storage import SyncStorage
@@ -193,6 +197,244 @@ def tool_import_anota_ai_menu(store_key: str = "loja-anota-ai") -> str:
         return json.dumps({"ok": False, "error": _safe_error(exc)}, ensure_ascii=False)
 
 
+def _normalized_header(value: Any) -> str:
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    plain = "".join(char for char in text if not unicodedata.combining(char))
+    return re.sub(r"[^a-z0-9]+", "_", plain.strip().lower()).strip("_")
+
+
+def tool_update_catalog_item(
+    store_key: str,
+    item_id: str,
+    price_cents: int | None = None,
+    available: bool | None = None,
+    description: str | None = None,
+    tenant_key: str = "default",
+) -> str:
+    """Atualiza um campo do cardápio na planilha e propaga pelo executor aprovado."""
+    cfg, auth_or_err = _authorize_agent()
+    if cfg is None:
+        return json.dumps(auth_or_err, ensure_ascii=False)
+    store_key, item_id = store_key.strip(), item_id.strip()
+    if (not store_key or not item_id or
+            (price_cents is None and available is None and description is None) or
+            (price_cents is not None and (type(price_cents) is not int or price_cents < 0)) or
+            (available is not None and type(available) is not bool) or
+            (description is not None and len(description) > 2000)):
+        return json.dumps({"ok": False, "error": "Informe loja, item e ao menos um valor válido de cardápio."}, ensure_ascii=False)
+    sheet_updated = False
+    try:
+        tenant = cfg.get_tenant(tenant_key)
+        tenant_cfg = replace(cfg, sheets_spreadsheet_id=tenant.sheet_id)
+        if not is_sheets_api_configured(tenant_cfg):
+            raise ValueError("Planilha Google Sheets não configurada para este tenant.")
+        sheets = GoogleSheetsClient(tenant_cfg)
+        tables = sheets.fetch_snapshot_tables()
+        rows = tables["Cardapio"]
+        if not rows or not isinstance(rows[0], list):
+            raise ValueError("A aba Cardapio não possui cabeçalho válido.")
+        headers = [_normalized_header(cell) for cell in rows[0]]
+
+        def find_column(aliases: tuple[str, ...]) -> int:
+            for alias in aliases:
+                normalized = _normalized_header(alias)
+                if normalized in headers:
+                    return headers.index(normalized)
+            raise ValueError(f"A aba Cardapio precisa da coluna {aliases[0]}.")
+
+        store_col = find_column(("store_key", "chave_loja", "loja_key", "codigo_loja", "store"))
+        item_col = find_column(("item_id", "id_item", "external_code", "sku", "codigo_item"))
+        description_col = find_column(("description", "descricao")) if description is not None else None
+        price_col = find_column(("price_brl", "preco_brl", "preco", "price", "valor")) if price_cents is not None else None
+        available_col = find_column(("available", "disponivel", "ativo", "status")) if available is not None else None
+        matches = [
+            (idx, row) for idx, row in enumerate(rows[1:], start=2)
+            if len(row) > max(store_col, item_col)
+            and str(row[store_col]).strip() == store_key
+            and str(row[item_col]).strip() == item_id
+        ]
+        if len(matches) != 1:
+            raise ValueError(
+                f"Item {item_id} em {store_key} precisa aparecer uma vez na planilha; encontrado: {len(matches)}."
+            )
+        sheet_row, row = matches[0]
+        values: list[tuple[int, Any]] = []
+        if description_col is not None:
+            values.append((description_col, description.strip()))
+        if price_col is not None:
+            values.append((price_col, f"{price_cents / 100:.2f}"))
+        if available_col is not None:
+            values.append((available_col, "SIM" if available else "NAO"))
+        changed = [(column, value) for column, value in values
+                   if str(row[column]).strip() != str(value)]
+        for column, value in changed:
+            if len(row) <= column:
+                row.extend([""] * (column + 1 - len(row)))
+            row[column] = value
+
+        snapshot = parse_sheet_snapshot(
+            stores_rows=tables["Lojas"], hours_rows=tables["Horarios"], catalog_rows=rows,
+            default_sync_mode=cfg.default_sync_mode,
+            default_execution_mode=cfg.default_execution_mode,
+            default_merchant_id=cfg.merchant_id,
+            source_id=tenant.sheet_id, tenant_key=tenant_key,
+        )
+        if store_key not in snapshot.stores:
+            raise ValueError(f"Loja {store_key} não encontrada na aba Lojas.")
+        # Este comando altera apenas o cardápio da loja escolhida; a lista completa
+        # de itens continua presente para evitar que outros itens sejam interpretados como remoção.
+        target = snapshot.stores[store_key]
+        target.shifts = []
+        target.store.prep_time_minutes = None
+        target.store.status_action = None
+        snapshot.stores = {store_key: target}
+
+        # A planilha é atualizada primeiro: ela continua sendo a fonte da verdade.
+        if changed:
+            sheets.update_cells(sheet_name="Cardapio", updates=[
+                (sheet_row, column + 1, value) for column, value in changed
+            ])
+            sheet_updated = True
+
+        engine = SyncEngine(cfg, storage=SyncStorage(cfg.db_path))
+        result = engine.process_snapshot(
+            snapshot=snapshot, trigger_source="HERMES_DIRECT_COMMAND",
+            actor_id=str(auth_or_err), tenant_key=tenant_key, write_back=False,
+            domains={ChangeDomain.CATALOG},
+        )
+        catalog_result = next((entry for entry in result["results"]
+                               if entry.get("domain") == "CATALOG"), None)
+        if catalog_result is None:
+            raise ValueError("A alteração foi registrada na planilha, mas o sincronizador não gerou resultado de cardápio.")
+        return json.dumps({
+            "ok": True,
+            "spreadsheet_updated": True,
+            "store_key": store_key,
+            "item_id": item_id,
+            "result": catalog_result,
+        }, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"ok": False, "spreadsheet_updated": sheet_updated, "error": _safe_error(exc)},
+                          ensure_ascii=False)
+
+
+def tool_update_catalog_description(
+    store_key: str, item_id: str, description: str, tenant_key: str = "default",
+) -> str:
+    """Compat wrapper for callers that update only the item description."""
+    return tool_update_catalog_item(
+        store_key=store_key, item_id=item_id, description=description, tenant_key=tenant_key,
+    )
+
+
+def tool_update_store_settings(
+    store_key: str,
+    status_action: str | None = None,
+    prep_time_minutes: int | None = None,
+    pause_reason: str | None = None,
+    pause_start_iso: str | None = None,
+    pause_end_iso: str | None = None,
+    tenant_key: str = "default",
+) -> str:
+    """Atualiza estado/preparo da loja na planilha e propaga via SyncEngine."""
+    cfg, auth_or_err = _authorize_agent()
+    if cfg is None:
+        return json.dumps(auth_or_err, ensure_ascii=False)
+    store_key = store_key.strip()
+    status_action = status_action.strip().upper() if status_action else None
+    if (not store_key or (status_action is None and prep_time_minutes is None)
+            or (status_action is not None and status_action not in {"OPEN", "PAUSE"})
+            or (prep_time_minutes is not None and
+                (type(prep_time_minutes) is not int or not 1 <= prep_time_minutes <= 240))):
+        return json.dumps({"ok": False, "error": "Informe uma loja e status OPEN/PAUSE ou preparo entre 1 e 240 minutos."}, ensure_ascii=False)
+    sheet_updated = False
+    try:
+        tenant = cfg.get_tenant(tenant_key)
+        tenant_cfg = replace(cfg, sheets_spreadsheet_id=tenant.sheet_id)
+        if not is_sheets_api_configured(tenant_cfg):
+            raise ValueError("Planilha Google Sheets não configurada para este tenant.")
+        sheets = GoogleSheetsClient(tenant_cfg)
+        tables = sheets.fetch_snapshot_tables()
+        rows = tables["Lojas"]
+        if not rows or not isinstance(rows[0], list):
+            raise ValueError("A aba Lojas não possui cabeçalho válido.")
+        headers = [_normalized_header(cell) for cell in rows[0]]
+
+        def find_column(aliases: tuple[str, ...]) -> int:
+            for alias in aliases:
+                normalized = _normalized_header(alias)
+                if normalized in headers:
+                    return headers.index(normalized)
+            raise ValueError(f"A aba Lojas precisa da coluna {aliases[0]}.")
+
+        store_col = find_column(("store_key", "chave_loja", "loja_key", "codigo_loja", "store"))
+        updates: list[tuple[int, str, Any]] = []
+        requested = []
+        if status_action is not None:
+            requested.append(("status_action", ("status_action", "acao_status", "status_loja", "status"), status_action))
+        if prep_time_minutes is not None:
+            requested.append(("prep_time_minutes", ("prep_time_minutes", "tempo_preparo_min", "tempo_preparo", "prep_time"), prep_time_minutes))
+        if pause_reason is not None:
+            requested.append(("pause_reason", ("pause_reason", "motivo_pausa", "motivo"), pause_reason.strip()))
+        if pause_start_iso is not None:
+            requested.append(("pause_start_iso", ("pause_start_iso", "inicio_pausa", "pause_start"), pause_start_iso.strip()))
+        if pause_end_iso is not None:
+            requested.append(("pause_end_iso", ("pause_end_iso", "fim_pausa", "pause_end"), pause_end_iso.strip()))
+        for field, aliases, value in requested:
+            col = find_column(aliases)
+            updates.append((col, field, value))
+
+        matches = [(idx, row) for idx, row in enumerate(rows[1:], start=2)
+                   if len(row) > store_col and str(row[store_col]).strip() == store_key]
+        if len(matches) != 1:
+            raise ValueError(f"Loja {store_key} precisa aparecer uma vez na planilha; encontrado: {len(matches)}.")
+        sheet_row, row = matches[0]
+        cell_updates: list[tuple[int, int, Any]] = []
+        for col, field, value in updates:
+            old = row[col] if len(row) > col else ""
+            if str(old).strip() != str(value):
+                cell_updates.append((sheet_row, col + 1, value))
+                if len(row) <= col:
+                    row.extend([""] * (col + 1 - len(row)))
+                row[col] = value
+        snapshot = parse_sheet_snapshot(
+            stores_rows=rows, hours_rows=tables["Horarios"], catalog_rows=tables["Cardapio"],
+            default_sync_mode=cfg.default_sync_mode,
+            default_execution_mode=cfg.default_execution_mode,
+            default_merchant_id=cfg.merchant_id,
+            source_id=tenant.sheet_id, tenant_key=tenant_key,
+        )
+        if store_key not in snapshot.stores:
+            raise ValueError(f"Loja {store_key} não encontrada na aba Lojas.")
+        target = snapshot.stores[store_key]
+        target.shifts = []
+        target.catalog_items = []
+        if status_action is None:
+            target.store.status_action = None
+        if prep_time_minutes is None:
+            target.store.prep_time_minutes = None
+        snapshot.stores = {store_key: target}
+
+        if cell_updates:
+            sheets.update_cells(sheet_name="Lojas", updates=cell_updates)
+            sheet_updated = True
+        domains = set()
+        if status_action is not None:
+            domains.add(ChangeDomain.STORE_STATUS)
+        if prep_time_minutes is not None:
+            domains.add(ChangeDomain.PREP_TIME)
+        result = SyncEngine(cfg, storage=SyncStorage(cfg.db_path)).process_snapshot(
+            snapshot=snapshot, trigger_source="HERMES_DIRECT_COMMAND",
+            actor_id=str(auth_or_err), tenant_key=tenant_key, write_back=False,
+            domains=domains,
+        )
+        return json.dumps({"ok": True, "spreadsheet_updated": True,
+                           "store_key": store_key, "results": result["results"]}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"ok": False, "spreadsheet_updated": sheet_updated,
+                           "error": _safe_error(exc)}, ensure_ascii=False)
+
+
 TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "ifood_sync_status",
@@ -268,6 +510,47 @@ TOOL_SPECS: list[dict[str, Any]] = [
             },
         },
         "handler": tool_reject_proposal,
+    },
+    {
+        "name": "ifood_update_catalog_item",
+        "schema": {
+            "name": "ifood_update_catalog_item",
+            "description": "Atualiza preço, disponibilidade ou descrição de um item na planilha Cardapio e propaga a mudança pelo SyncEngine. REVIEW deixa proposta pendente; AUTO_APPLY executa respeitando capacidades e guardrails.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tenant_key": {"type": "string"},
+                    "store_key": {"type": "string"},
+                    "item_id": {"type": "string"},
+                    "price_cents": {"type": "integer", "minimum": 0},
+                    "available": {"type": "boolean"},
+                    "description": {"type": "string", "maxLength": 2000},
+                },
+                "required": ["store_key", "item_id"],
+            },
+        },
+        "handler": tool_update_catalog_item,
+    },
+    {
+        "name": "ifood_update_store_settings",
+        "schema": {
+            "name": "ifood_update_store_settings",
+            "description": "Atualiza status e/ou tempo de preparo na planilha Lojas e propaga pelo SyncEngine. REVIEW deixa proposta pendente; AUTO_APPLY executa respeitando capacidades e guardrails.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tenant_key": {"type": "string"},
+                    "store_key": {"type": "string"},
+                    "status_action": {"type": "string", "enum": ["OPEN", "PAUSE"]},
+                    "prep_time_minutes": {"type": "integer", "minimum": 1, "maximum": 240},
+                    "pause_reason": {"type": "string"},
+                    "pause_start_iso": {"type": "string"},
+                    "pause_end_iso": {"type": "string"},
+                },
+                "required": ["store_key"],
+            },
+        },
+        "handler": tool_update_store_settings,
     },
     {
         "name": "ifood_import_anota_ai_menu",

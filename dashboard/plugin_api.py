@@ -430,6 +430,22 @@ async def confirm_sync_proposal(
         raise HTTPException(400, str(exc)) from exc
 
 
+@router.post("/sync/portal-dry-run/approve")
+async def approve_portal_dry_run(body: dict[str, str], request: Request,
+                                 cfg: Config = Depends(operator)):
+    required = ("store_key", "domain")
+    if any(not body.get(key) for key in required):
+        raise HTTPException(400, "store_key e domain são obrigatórios")
+    tenant_key = _tenant(cfg, body.get("tenant_key"))
+    actor = request.state.ifood_operator_id
+    try:
+        await asyncio.to_thread(SyncStorage(cfg.db_path).approve_playwright_dry_run,
+            tenant_key=tenant_key, store_key=body["store_key"], domain=body["domain"], actor_id=actor)
+        return {"ok": True, "tenant_key": tenant_key, "store_key": body["store_key"], "domain": body["domain"]}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @router.post("/sync/proposals/{proposal_id}/reject")
 async def reject_sync_proposal(
     proposal_id: str,

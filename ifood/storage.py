@@ -138,6 +138,14 @@ CREATE TABLE IF NOT EXISTS auto_write_budget (
     created_epoch REAL NOT NULL,
     units INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS portal_dry_run_approvals (
+    tenant_key TEXT NOT NULL,
+    store_key TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    approved_by TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_key,store_key,domain)
+);
 CREATE INDEX IF NOT EXISTS idx_auto_write_budget_window
     ON auto_write_budget(tenant_key,store_key,created_epoch);
 """
@@ -914,6 +922,29 @@ class SyncStorage:
             "updated_at": now,
             "expires_at": expires_at,
         }
+
+    def approve_playwright_dry_run(self, *, tenant_key: str, store_key: str,
+                                   domain: str, actor_id: str) -> None:
+        """Grava aprovação explícita por loja/domínio após revisão do dry-run."""
+        tenant = _require_tenant_key(tenant_key)
+        key = f"{tenant}:{store_key}:{domain}"
+        with connection_scope(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM audit_events WHERE tenant_key=? AND store_key=? AND domain=? AND outcome='DRY_RUN_PENDING_APPROVAL' LIMIT 1",
+                (tenant, store_key, domain),
+            ).fetchone()
+            if not row:
+                raise ValueError("Não há dry-run pendente para esta loja e domínio.")
+            conn.execute("INSERT OR REPLACE INTO portal_dry_run_approvals(tenant_key,store_key,domain,approved_by,approved_at) VALUES(?,?,?,?,?)",
+                         (tenant, store_key, domain, actor_id, _utc_now()))
+            conn.execute("INSERT INTO audit_events (id,tenant_key,timestamp_utc,actor_id,store_key,domain,trigger_source,backend_used,outcome,summary,details_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                         (str(uuid.uuid4()), tenant, _utc_now(), actor_id, store_key, domain, "PLAYWRIGHT_DRY_RUN_APPROVAL", "PLAYWRIGHT", "DRY_RUN_APPROVED", "Dry-run aprovado pelo operador.", json.dumps({"key": key})))
+
+    def is_playwright_dry_run_approved(self, *, tenant_key: str, store_key: str, domain: str) -> bool:
+        tenant = _require_tenant_key(tenant_key)
+        with connection_scope(self.db_path) as conn:
+            return conn.execute("SELECT 1 FROM portal_dry_run_approvals WHERE tenant_key=? AND store_key=? AND domain=?",
+                                (tenant, store_key, domain)).fetchone() is not None
 
     @staticmethod
     def _updated_portal_metrics(conn, tenant: str, channel: str, metric: str | None) -> dict[str, int]:

@@ -13,7 +13,7 @@ import { React, useCallback, useEffect, useState } from './hermesReact';
 
 /**
  * Aba do painel web — MESMO modelo da página nativa do app desktop:
- * a planilha é o comando; nada de "Confirmar/Aplicar" no caminho principal.
+ * A execução acontece pela IA; o dashboard exibe prontidão, resultados e auditoria.
  * Aprovação humana existe só onde o motor não pode decidir:
  * resultado incerto (reconciliar) e proposta bloqueada (descartar).
  */
@@ -197,7 +197,7 @@ export function IfoodStorePage() {
   const proposals = ov?.proposals || [];
   const events = ov?.audit_events || [];
   const snaps = ov?.snapshots || [];
-  const allSessions = (ov?.portal_sessions || {}) as Record<string, Record<string, { state?: string; last_error?: string | null; expires_at?: string | null; metrics?: Record<string, number> }>>;
+  const allSessions = ov?.portal_sessions || {};
   const sessions = allSessions[tenant] || (ov?.tenant_key ? allSessions[ov.tenant_key] : undefined) || Object.values(allSessions)[0] || {};
   const pending = proposals.filter((p) => p.status === 'PENDING' || p.status === 'BLOCKED');
   const uncertain = proposals.filter((p) => p.status === 'UNCERTAIN');
@@ -251,7 +251,7 @@ export function IfoodStorePage() {
           <div className="ifood-eyebrow">Hermes · operação de lojas</div>
           <h1>Loja iFood / Sheets</h1>
           <p className="ifood-subtitle">
-            A planilha é o comando. A divergência é aplicada e registrada com autor — o Telegram avisa, não autoriza.
+            Alterações chegam pela planilha ou por pedidos à IA. A IA executa nos canais e este painel acompanha resultados e auditoria.
           </p>
         </div>
         <div className="ifood-header-actions">
@@ -567,9 +567,9 @@ export function IfoodStorePage() {
         {tab === 'sheet' ? (
           <section className="ifood-stack">
             <div className="ifood-section-card">
-              <h2 className="ifood-section-title">Sincronizar a planilha</h2>
+              <h2 className="ifood-section-title">Entradas e sincronização</h2>
               <p className="ifood-muted">
-                Lê a planilha (fonte da verdade), compara com o estado da loja e aplica quando a política é AUTO_APPLY e a capacidade está liberada. Sem capacidade, fica registrado com o motivo.
+                A planilha e os pedidos enviados à IA iniciam alterações. A execução usa API ou Playwright conforme a capacidade liberada; o painel registra o resultado e o motivo de qualquer bloqueio.
               </p>
               <div className="ifood-row-actions">
                 <button
@@ -637,7 +637,7 @@ export function IfoodStorePage() {
         ) : null}
 
         <footer className="ifood-footer">
-          A planilha é a fonte da verdade. Mudanças sem capacidade liberada ou bloqueadas por guardrail ficam registradas na fila para auditoria.
+          A IA executa alterações autorizadas nos canais. O painel apresenta mudanças, bloqueios e auditoria para acompanhamento.
         </footer>
       </div>
     </main>

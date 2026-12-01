@@ -291,6 +291,7 @@ class SyncEngine:
                     channel=store.channel.value,
                     state=sess_status,
                     last_error=last_err,
+                    expires_at=read_res.get("session_expires_at"),
                 )
             if read_res.get("observed") is True:
                 self._last_observation_detail = {"outcome": SyncOutcome.CONFIRMED.value, "reason": None}
@@ -515,6 +516,8 @@ class SyncEngine:
                     required.add("catalog_price")
                 if item.get("available") is not None and item.get("available") != old.get("available"):
                     required.add("catalog_availability")
+                if item.get("description") is not None and item.get("description") != old.get("description"):
+                    required.add("catalog_description")
             return required
         if domain == ChangeDomain.OPENING_HOURS:
             return {"opening_hours"}
@@ -539,16 +542,22 @@ class SyncEngine:
                 store=store, domain=domain, proposed_payload=proposed_payload
             )
             outcome_val = str(res.get("outcome") or "")
-            metric = "reads" if outcome_val == "DRY_RUN_PENDING_APPROVAL" else "writes" if outcome_val == SyncOutcome.CONFIRMED.value else "divergences" if outcome_val in {SyncOutcome.DIVERGENT.value, SyncOutcome.UNCERTAIN.value} else None
-            self.storage.update_portal_session_status(
-                tenant_key=store.tenant_key or "default", channel=store.channel.value,
-                state=("LOGIN_REQUIRED" if outcome_val == SyncOutcome.LOGIN_REQUIRED.value else
-                       "EXPIRED" if outcome_val == SyncOutcome.CAPTCHA_OR_BOT_BLOCK.value else
-                       "OK" if outcome_val in {SyncOutcome.CONFIRMED.value, "DRY_RUN_PENDING_APPROVAL"} else "ERROR"),
-                last_error=res.get("message") if outcome_val not in {SyncOutcome.CONFIRMED.value, "DRY_RUN_PENDING_APPROVAL"} else None,
-                metric=metric,
-            )
-            if outcome_val in {SyncOutcome.LOGIN_REQUIRED.value, SyncOutcome.CAPTCHA_OR_BOT_BLOCK.value} or "drift" in str(res.get("message", "")).lower():
+            evidence = res.get("evidence")
+            if evidence is None and res.get("item_results"):
+                evidence = {
+                    row.get("item_id"): row["evidence"]
+                    for row in res["item_results"]
+                    if isinstance(row, dict) and row.get("evidence")
+                }
+            if evidence:
+                self.storage.log_audit(
+                    tenant_key=store.tenant_key or "default", actor_id="playwright",
+                    store_key=store.store_key, domain=domain.value,
+                    trigger_source="PLAYWRIGHT_WRITE", backend_used=BackendUsed.PLAYWRIGHT.value,
+                    outcome=outcome_val, summary=str(res.get("message") or outcome_val),
+                    details={"evidence": evidence, "proposal_payload_hash": canonical_digest(proposed_payload)},
+                )
+            if outcome_val in {SyncOutcome.LOGIN_REQUIRED.value, SyncOutcome.CAPTCHA_OR_BOT_BLOCK.value, SyncOutcome.DRIFT_DETECTED.value}:
                 notify_event(self.config, self.storage, store.tenant_key or "default",
                              f"portal:{store.store_key}:{domain.value}:{outcome_val}",
                              "PORTAL_ALERT", f"{store.store_key} / {store.channel.value}: {outcome_val} — {res.get('message', '')}")
@@ -558,6 +567,13 @@ class SyncEngine:
                     channel=store.channel.value,
                     state="OK",
                     last_error=None,
+                    metric="writes",
+                    expires_at=res.get("session_expires_at"),
+                )
+            elif outcome_val == "DRY_RUN_PENDING_APPROVAL":
+                self.storage.update_portal_session_status(
+                    tenant_key=store.tenant_key or "default", channel=store.channel.value,
+                    state=outcome_val, last_error=None, metric="reads",
                 )
             elif outcome_val == SyncOutcome.LOGIN_REQUIRED.value:
                 self.storage.update_portal_session_status(
@@ -570,12 +586,19 @@ class SyncEngine:
                 SyncOutcome.CAPTCHA_OR_BOT_BLOCK.value,
                 SyncOutcome.ERROR.value,
                 SyncOutcome.UNCERTAIN.value,
+                SyncOutcome.DIVERGENT.value,
+                SyncOutcome.DRIFT_DETECTED.value,
             }:
                 self.storage.update_portal_session_status(
                     tenant_key=store.tenant_key or "default",
                     channel=store.channel.value,
-                    state="EXPIRED" if outcome_val == SyncOutcome.CAPTCHA_OR_BOT_BLOCK.value else "OK",
+                    state=("EXPIRED" if outcome_val == SyncOutcome.CAPTCHA_OR_BOT_BLOCK.value
+                           else "DRIFT" if outcome_val == SyncOutcome.DRIFT_DETECTED.value else "ERROR"),
                     last_error=str(res.get("message") or ""),
+                    metric="divergences" if outcome_val in {
+                        SyncOutcome.DIVERGENT.value, SyncOutcome.UNCERTAIN.value,
+                        SyncOutcome.DRIFT_DETECTED.value,
+                    } else None,
                 )
             return res
 
@@ -994,10 +1017,11 @@ class SyncEngine:
         tenant_key: str | None = None,
         dry_run: bool = False,
         write_back: bool = True,
+        domains: set[ChangeDomain] | None = None,
     ) -> dict[str, Any]:
         resolved_tenant = self._resolve_snapshot_tenant(snapshot, tenant_key)
         results: list[dict[str, Any]] = []
-        auto_candidates: list[tuple[dict[str, Any], int]] = []
+        auto_candidates: list[dict[str, Any]] = []
 
         for store_key in sorted(snapshot.stores):
             state = snapshot.stores[store_key]
@@ -1008,6 +1032,8 @@ class SyncEngine:
                 continue
 
             for domain in self._state_domains_for_store(state):
+                if domains is not None and domain not in domains:
+                    continue
                 proposed_payload = state.domain_payload(domain)
                 if proposed_payload is None:
                     continue
@@ -1106,6 +1132,33 @@ class SyncEngine:
                     api_fallback_reason = str(
                         self._last_observation_detail.get("reason")
                         or "Falha de autorização na API iFood"
+                    )
+                    backend = BackendUsed.PLAYWRIGHT
+                    backend_reason = None
+                    current_state, live_observed = self._observe_current(
+                        store=store,
+                        domain=domain,
+                        backend=backend,
+                        desired_payload=proposed_payload,
+                        last_snapshot=last_snap,
+                    )
+                # iFood's catalog API can update price and availability, but not
+                # item descriptions. Route only changed descriptions to a
+                # separately validated portal session when that capability is enabled.
+                if (
+                    backend == BackendUsed.IFOOD_API
+                    and domain == ChangeDomain.CATALOG
+                    and "catalog_description" in self._required_capabilities(
+                        domain, current_state, proposed_payload
+                    )
+                    and store.execution_mode == ExecutionMode.API_FIRST
+                    and bool(store.portal_url)
+                    and domain.value in self.config.validated_portal_domains
+                    and "catalog_description" in self.config.write_capabilities
+                ):
+                    api_fallback_reason = (
+                        "A API do iFood não oferece escrita validada de descrição; "
+                        "execução direcionada ao portal homologado."
                     )
                     backend = BackendUsed.PLAYWRIGHT
                     backend_reason = None
@@ -1338,25 +1391,10 @@ class SyncEngine:
                 )
                 if (not dry_run and not warnings and store.sync_mode == SyncMode.AUTO_APPLY
                         and self.config.default_sync_mode == SyncMode.AUTO_APPLY.value):
-                    units = max(1, diff.get("total_changed", 1))
-                    auto_candidates.append((results[-1], units))
+                    auto_candidates.append(results[-1])
 
         auto_notified_proposals: set[str] = set()
-        for row, units in auto_candidates:
-            if not self.storage.claim_auto_write_budget(
-                resolved_tenant, row["store_key"], units,
-                self.config.max_auto_writes_per_minute,
-            ):
-                row.update(outcome=SyncOutcome.BLOCKED_GUARDRAIL.value,
-                           message="Limite de escritas automáticas por minuto atingido.")
-                self.storage.log_audit(
-                    tenant_key=resolved_tenant, actor_id=actor_id,
-                    store_key=row["store_key"], domain=row["domain"],
-                    trigger_source=trigger_source, backend_used=row["backend_used"],
-                    outcome=row["outcome"], summary=row["message"],
-                    details={"proposal_id": row["proposal_id"], "automatic": True},
-                )
-                continue
+        for row in auto_candidates:
             try:
                 applied = self.confirm_proposal(
                     proposal_id=row["proposal_id"], actor_id=actor_id,
@@ -1498,6 +1536,12 @@ class SyncEngine:
             raise PermissionError(
                 "Proposta possui alertas de guardrail; confirme com override_guardrail=True."
             )
+        budget_units = max(1, int((prop.get("diff") or {}).get("total_changed", 1)))
+        if not self.storage.claim_auto_write_budget(
+            resolved_tenant, prop["store_key"], budget_units,
+            self.config.max_auto_writes_per_minute,
+        ):
+            raise PermissionError("Limite de escritas por minuto atingido para esta loja.")
         if not self.storage.claim_proposal(proposal_id, tenant_key=resolved_tenant):
             raise ValueError("Proposta expirada ou já em execução.")
 
@@ -1550,6 +1594,7 @@ class SyncEngine:
                 execution_id=proposal_id, merchant_id=store.merchant_id,
                 channel=store.channel.value, domain=domain,
                 payload=proposed_payload, actor_id=actor_id,
+                budget_reserved=True,
             ):
                 exec_res = self._execute_write(
                     store=store, domain=domain, backend=backend,
@@ -1819,6 +1864,8 @@ def build_portal_session_overview(
                     "state": "NÃO CONFIGURADO",
                     "last_error": None,
                     "updated_at": None,
+                    "expires_at": None,
+                    "metrics": {},
                 }
                 continue
 
@@ -1829,6 +1876,8 @@ def build_portal_session_overview(
                     "state": "NÃO CONFIGURADO",
                     "last_error": None,
                     "updated_at": None,
+                    "expires_at": None,
+                    "metrics": {},
                 }
                 continue
 
@@ -1860,6 +1909,8 @@ def build_portal_session_overview(
                 "state": state,
                 "last_error": last_err,
                 "updated_at": latest.get("timestamp_utc"),
+                "expires_at": None,
+                "metrics": {},
             }
 
         overview[t_key] = tenant_map

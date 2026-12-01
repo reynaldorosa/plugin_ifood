@@ -14,6 +14,7 @@ from urllib.parse import parse_qs
 import pytest
 
 from dashboard import plugin_api
+from ifood import hermes_tools
 from ifood.config import Config, TenantConfig
 from ifood.models import ChangeDomain, SheetStoreConfig, StoreChannel, SyncOutcome
 from ifood.playwright_executor import (
@@ -78,6 +79,10 @@ class _MockPortalHandler(BaseHTTPRequestHandler):
             return
 
         if self.path.startswith("/portal"):
+            if self.state.get("timeout_after_save"):
+                self.state["timeout_after_save"] = False
+                self.close_connection = True
+                return
             checked = "checked" if self.state["available"] else ""
             price_input_html = (
                 ""
@@ -99,21 +104,28 @@ class _MockPortalHandler(BaseHTTPRequestHandler):
                 </div>'''
             html = f"""
             <html>
-              <head><title>Portal Parceiro Mock</title></head>
-              <meta name="dom-version" content="{self.state.get('dom_version', 1)}" />
+              <head><title>Portal Parceiro Mock</title><meta name="dom-version" content="{self.state.get('dom_version', 1)}" /></head>
               <body>
                 <div data-hermes-merchant-id="{self.state['merchant_id']}"
                      data-hermes-store-name="{self.state['store_name']}"></div>
                 <input data-hermes-field="prep_time_minutes" value="{self.state['prep_time_minutes']}" />
                 <button data-hermes-action="save-prep-time"
-                        onclick="fetch('/save?prep=' + document.querySelector('[data-hermes-field=prep_time_minutes]').value)">Salvar Preparo</button>
+                        onclick="fetch('{('/timeout-save' if self.state.get('timeout_on_save') else '/save')}?prep=' + document.querySelector('[data-hermes-field=prep_time_minutes]').value)">Salvar Preparo</button>
+                <select data-hermes-field="store_status">
+                  <option value="OPEN" {'selected' if self.state['store_status'] == 'OPEN' else ''}>Aberta</option>
+                  <option value="PAUSE" {'selected' if self.state['store_status'] == 'PAUSE' else ''}>Pausada</option>
+                </select>
+                <input data-hermes-field="pause_reason" value="{self.state.get('pause_reason', '')}" />
+                <button data-hermes-action="save-status"
+                        onclick="fetch('/save?status=' + document.querySelector('[data-hermes-field=store_status]').value + '&reason=' + encodeURIComponent(document.querySelector('[data-hermes-field=pause_reason]').value))">Salvar Status</button>
 
                 <div data-hermes-item-id="item-1">
                   <span data-hermes-field="item_name">{self.state['item_name']}</span>
                   {price_input_html}
+                  <textarea data-hermes-field="description">{self.state.get('description', '')}</textarea>
                   <input type="checkbox" data-hermes-field="available" {checked} />
                   <button data-hermes-action="save-item"
-                          onclick="fetch('/save?price=' + (this.parentElement.querySelector('[data-hermes-field=price_brl]') ? this.parentElement.querySelector('[data-hermes-field=price_brl]').value : '') + '&avail=' + (this.parentElement.querySelector('[data-hermes-field=available]').checked ? '1' : '0'))">Salvar Item</button>
+                          onclick="fetch('/save?price=' + (this.parentElement.querySelector('[data-hermes-field=price_brl]') ? this.parentElement.querySelector('[data-hermes-field=price_brl]').value : '') + '&description=' + encodeURIComponent(this.parentElement.querySelector('[data-hermes-field=description]').value) + '&avail=' + (this.parentElement.querySelector('[data-hermes-field=available]').checked ? '1' : '0'))">Salvar Item</button>
                 </div>
                 {second_html}
               </body>
@@ -130,14 +142,26 @@ class _MockPortalHandler(BaseHTTPRequestHandler):
                 qs = parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
                 if "prep" in qs:
                     self.state["prep_time_minutes"] = qs["prep"][0]
+                if "status" in qs:
+                    self.state["store_status"] = qs["status"][0]
+                if "reason" in qs:
+                    self.state["pause_reason"] = qs["reason"][0]
                 if "price" in qs and qs["price"][0]:
                     self.state["second_price_brl" if qs.get("item") == ["2"] else "price_brl"] = qs["price"][0]
                 if "avail" in qs:
                     self.state["second_available" if qs.get("item") == ["2"] else "available"] = qs["avail"][0] == "1"
+                if "description" in qs:
+                    self.state["description"] = qs["description"][0]
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps({"ok": True}).encode("utf-8"))
+            return
+
+        if self.path.startswith("/timeout-save"):
+            self.state["prep_time_minutes"] = "35"
+            self.state["timeout_after_save"] = True
+            self.close_connection = True
             return
 
         self.send_response(404)
@@ -152,7 +176,9 @@ def mock_portal():
             "store_name": "Padaria Centro",
             "prep_time_minutes": "20",
             "store_status": "OPEN",
+            "pause_reason": "",
             "item_name": "Pão de Queijo",
+            "description": "Pão de queijo com cebola",
             "price_brl": "29.90",
             "available": True,
             "ignore_writes": False,
@@ -163,6 +189,8 @@ def mock_portal():
             "duplicate_price_field": False,
             "dom_version": 1,
             "delay_after_save": False,
+            "timeout_on_save": False,
+            "timeout_after_save": False,
         }
     )
     server = ThreadingHTTPServer(("127.0.0.1", 0), _MockPortalHandler)
@@ -605,6 +633,253 @@ def test_playwright_catalog_batch_reads_back_each_item(tmp_path: Path, mock_port
     assert _MockPortalHandler.state["second_price_brl"] == "13.00"
 
 
+def test_playwright_updates_catalog_description_with_readback(tmp_path: Path, mock_portal: str) -> None:
+    cfg = replace(_make_playwright_config(tmp_path),
+                  write_capabilities=frozenset({"catalog_description"}))
+    engine = SyncEngine(cfg, storage=SyncStorage(cfg.db_path))
+    snapshot = parse_sheet_snapshot(
+        stores_rows=[{"store_key": "padaria-centro", "merchant_id": MERCHANT_1,
+                      "store_name": "Padaria Centro", "execution_mode": "PLAYWRIGHT_ONLY",
+                      "portal_url": f"{mock_portal}/portal"}],
+        catalog_rows=[{"store_key": "padaria-centro", "item_id": "item-1",
+                       "item_name": "Pão de Queijo",
+                       "description": "Pão de queijo sem cebola"}],
+        tenant_key="padaria-a",
+    )
+    planned = engine.process_snapshot(snapshot=snapshot, trigger_source="HERMES_DIRECT_COMMAND",
+                                      actor_id="operator", tenant_key="padaria-a", write_back=False)
+    assert planned["results"][0]["backend_used"] == "PLAYWRIGHT"
+    confirmed = engine.confirm_proposal(proposal_id=planned["results"][0]["proposal_id"],
+                                        actor_id="operator", tenant_key="padaria-a", write_back=False)
+    assert confirmed["execution"]["outcome"] == "CONFIRMED"
+    assert confirmed["execution"]["observed"][0]["description"] == "Pão de queijo sem cebola"
+    assert _MockPortalHandler.state["description"] == "Pão de queijo sem cebola"
+
+
+@pytest.mark.parametrize(("sync_mode", "expected_outcome", "expected_description"), [
+    ("REVIEW", "PENDING_REVIEW", "Pão de queijo com cebola"),
+    ("AUTO_APPLY", "CONFIRMED", "Pão de queijo sem cebola"),
+])
+def test_hermes_direct_description_command_updates_sheet_and_portal(
+    tmp_path: Path, mock_portal: str, monkeypatch: pytest.MonkeyPatch,
+    sync_mode: str, expected_outcome: str, expected_description: str,
+) -> None:
+    cfg = replace(
+        _make_playwright_config(tmp_path),
+        default_sync_mode=sync_mode,
+        sheets_spreadsheet_id="sheet-1",
+        google_access_token="token-for-test",
+        tenants={"padaria-a": TenantConfig("padaria-a", sheet_id="sheet-1", stores={
+            "padaria-centro": {"channel": "IFOOD", "merchant_id": MERCHANT_1,
+                               "write_capabilities": ["catalog_description"]},
+        })},
+        write_capabilities=frozenset({"catalog_description"}),
+    )
+
+    class FakeSheets:
+        rows: ClassVar[dict[str, list[list[Any]]]] = {
+            "Lojas": [["store_key", "merchant_id", "store_name", "execution_mode", "sync_mode", "portal_url"],
+                      ["padaria-centro", MERCHANT_1, "Padaria Centro", "PLAYWRIGHT_ONLY", sync_mode, f"{mock_portal}/portal"]],
+            "Horarios": [],
+            "Cardapio": [["store_key", "item_id", "item_name", "description"],
+                         ["padaria-centro", "item-1", "Pão de Queijo", "Pão de queijo com cebola"]],
+        }
+        updates: ClassVar[list[tuple[str, int, int, Any]]] = []
+        events: ClassVar[list[str]] = []
+
+        def __init__(self, _config: Config) -> None:
+            pass
+
+        def fetch_snapshot_tables(self) -> dict[str, list[list[Any]]]:
+            return self.rows
+
+        def update_cell(self, *, sheet_name: str, row: int, column: int, value: Any) -> None:
+            self.updates.append((sheet_name, row, column, value))
+            self.events.append("sheet_update")
+            self.rows[sheet_name][row - 1][column - 1] = value
+
+        def update_cells(self, *, sheet_name: str, updates: list[tuple[int, int, Any]]) -> None:
+            for row, column, value in updates:
+                self.update_cell(sheet_name=sheet_name, row=row, column=column, value=value)
+
+    monkeypatch.setattr(hermes_tools, "_authorize_agent", lambda: (cfg, "operator"))
+    monkeypatch.setattr(hermes_tools, "GoogleSheetsClient", FakeSheets)
+    original_process_snapshot = SyncEngine.process_snapshot
+
+    def record_process(self, **kwargs):
+        FakeSheets.events.append("sync")
+        return original_process_snapshot(self, **kwargs)
+
+    monkeypatch.setattr(SyncEngine, "process_snapshot", record_process)
+    result = json.loads(hermes_tools.tool_update_catalog_description(
+        store_key="padaria-centro", item_id="item-1",
+        description="Pão de queijo sem cebola", tenant_key="padaria-a",
+    ))
+    assert result["ok"] is True, result
+    assert result["spreadsheet_updated"] is True
+    assert result["result"]["outcome"] == expected_outcome
+    assert FakeSheets.updates == [("Cardapio", 2, 4, "Pão de queijo sem cebola")]
+    assert FakeSheets.events == ["sheet_update", "sync"]
+    assert _MockPortalHandler.state["description"] == expected_description
+    if sync_mode == "AUTO_APPLY":
+        events = SyncStorage(cfg.db_path).list_audit_events("padaria-a", limit=20)
+        evidence = next(event["details"].get("evidence") for event in events
+                        if isinstance(event.get("details"), dict)
+                        and event["details"].get("evidence"))
+        item_evidence = evidence["item-1"]
+        assert set(item_evidence) == {"path", "after"}
+        assert Path(item_evidence["path"]).is_file()
+        assert Path(item_evidence["after"]["path"]).is_file()
+
+
+@pytest.mark.parametrize(("sync_mode", "expected_outcome", "expected_prep"), [
+    ("REVIEW", "PENDING_REVIEW", "20"),
+    ("AUTO_APPLY", "CONFIRMED", "35"),
+])
+def test_hermes_direct_store_command_obeys_sync_policy(
+    tmp_path: Path, mock_portal: str, monkeypatch: pytest.MonkeyPatch,
+    sync_mode: str, expected_outcome: str, expected_prep: str,
+) -> None:
+    cfg = replace(
+        _make_playwright_config(tmp_path), default_sync_mode=sync_mode,
+        sheets_spreadsheet_id="sheet-1", google_access_token="token-for-test",
+        write_capabilities=frozenset({"prep_time"}),
+        tenants={"padaria-a": TenantConfig("padaria-a", sheet_id="sheet-1", stores={
+            "padaria-centro": {"channel": "IFOOD", "merchant_id": MERCHANT_1,
+                               "write_capabilities": ["prep_time"]},
+        })},
+    )
+
+    class FakeSheets:
+        rows: ClassVar[dict[str, list[list[Any]]]] = {
+            "Lojas": [["store_key", "merchant_id", "store_name", "execution_mode", "sync_mode", "portal_url", "prep_time_minutes"],
+                      ["padaria-centro", MERCHANT_1, "Padaria Centro", "PLAYWRIGHT_ONLY", sync_mode, f"{mock_portal}/portal", "20"]],
+            "Horarios": [], "Cardapio": [],
+        }
+        updates: ClassVar[list[tuple[str, int, int, Any]]] = []
+
+        def __init__(self, _config: Config) -> None:
+            pass
+
+        def fetch_snapshot_tables(self) -> dict[str, list[list[Any]]]:
+            return self.rows
+
+        def update_cells(self, *, sheet_name: str, updates: list[tuple[int, int, Any]]) -> None:
+            for row, column, value in updates:
+                self.updates.append((sheet_name, row, column, value))
+                self.rows[sheet_name][row - 1][column - 1] = value
+
+    monkeypatch.setattr(hermes_tools, "_authorize_agent", lambda: (cfg, "operator"))
+    monkeypatch.setattr(hermes_tools, "GoogleSheetsClient", FakeSheets)
+    result = json.loads(hermes_tools.tool_update_store_settings(
+        store_key="padaria-centro", prep_time_minutes=35, tenant_key="padaria-a",
+    ))
+    assert result["ok"] is True, result
+    assert result["spreadsheet_updated"] is True
+    assert result["results"][0]["outcome"] == expected_outcome
+    assert FakeSheets.updates == [("Lojas", 2, 7, 35)]
+    assert _MockPortalHandler.state["prep_time_minutes"] == expected_prep
+
+
+def test_hermes_direct_catalog_price_and_availability_updates_sheet_and_portal(
+    tmp_path: Path, mock_portal: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = replace(
+        _make_playwright_config(tmp_path), default_sync_mode="AUTO_APPLY",
+        sheets_spreadsheet_id="sheet-1", google_access_token="token-for-test",
+        write_capabilities=frozenset({"catalog_price", "catalog_availability"}),
+        tenants={"padaria-a": TenantConfig("padaria-a", sheet_id="sheet-1", stores={
+            "padaria-centro": {"channel": "IFOOD", "merchant_id": MERCHANT_1,
+                               "write_capabilities": ["catalog_price", "catalog_availability"]},
+        })},
+    )
+
+    class FakeSheets:
+        rows: ClassVar[dict[str, list[list[Any]]]] = {
+            "Lojas": [["store_key", "merchant_id", "store_name", "execution_mode", "sync_mode", "portal_url"],
+                      ["padaria-centro", MERCHANT_1, "Padaria Centro", "PLAYWRIGHT_ONLY", "AUTO_APPLY", f"{mock_portal}/portal"]],
+            "Horarios": [],
+            "Cardapio": [["store_key", "item_id", "item_name", "price_brl", "available", "description"],
+                         ["padaria-centro", "item-1", "Pão de Queijo", "29.90", "SIM", "Pão de queijo com cebola"]],
+        }
+        updates: ClassVar[list[tuple[str, int, int, Any]]] = []
+
+        def __init__(self, _config: Config) -> None:
+            pass
+
+        def fetch_snapshot_tables(self) -> dict[str, list[list[Any]]]:
+            return self.rows
+
+        def update_cells(self, *, sheet_name: str, updates: list[tuple[int, int, Any]]) -> None:
+            for row, column, value in updates:
+                self.updates.append((sheet_name, row, column, value))
+                self.rows[sheet_name][row - 1][column - 1] = value
+
+    monkeypatch.setattr(hermes_tools, "_authorize_agent", lambda: (cfg, "operator"))
+    monkeypatch.setattr(hermes_tools, "GoogleSheetsClient", FakeSheets)
+    result = json.loads(hermes_tools.tool_update_catalog_item(
+        store_key="padaria-centro", item_id="item-1", price_cents=3150,
+        available=False, tenant_key="padaria-a",
+    ))
+    assert result["ok"] is True, result
+    assert result["spreadsheet_updated"] is True
+    assert result["result"]["outcome"] == "CONFIRMED"
+    assert FakeSheets.updates == [("Cardapio", 2, 4, "31.50"), ("Cardapio", 2, 5, "NAO")]
+    assert _MockPortalHandler.state["price_brl"] == "31.50"
+    assert _MockPortalHandler.state["available"] is False
+
+
+def test_hermes_direct_pause_updates_sheet_and_portal(
+    tmp_path: Path, mock_portal: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = replace(
+        _make_playwright_config(tmp_path), default_sync_mode="AUTO_APPLY",
+        sheets_spreadsheet_id="sheet-1", google_access_token="token-for-test",
+        write_capabilities=frozenset({"store_pause"}),
+        validated_portal_domains=frozenset({"STORE_STATUS"}),
+        tenants={"padaria-a": TenantConfig("padaria-a", sheet_id="sheet-1", stores={
+            "padaria-centro": {"channel": "IFOOD", "merchant_id": MERCHANT_1,
+                               "write_capabilities": ["store_pause"]},
+        })},
+    )
+
+    class FakeSheets:
+        rows: ClassVar[dict[str, list[list[Any]]]] = {
+            "Lojas": [["store_key", "merchant_id", "store_name", "execution_mode", "sync_mode", "portal_url", "status_action", "pause_reason", "pause_start_iso", "pause_end_iso"],
+                      ["padaria-centro", MERCHANT_1, "Padaria Centro", "PLAYWRIGHT_ONLY", "AUTO_APPLY", f"{mock_portal}/portal", "", "", "", ""]],
+            "Horarios": [], "Cardapio": [],
+        }
+        updates: ClassVar[list[tuple[str, int, int, Any]]] = []
+
+        def __init__(self, _config: Config) -> None:
+            pass
+
+        def fetch_snapshot_tables(self) -> dict[str, list[list[Any]]]:
+            return self.rows
+
+        def update_cells(self, *, sheet_name: str, updates: list[tuple[int, int, Any]]) -> None:
+            for row, column, value in updates:
+                self.updates.append((sheet_name, row, column, value))
+                self.rows[sheet_name][row - 1][column - 1] = value
+
+    monkeypatch.setattr(hermes_tools, "_authorize_agent", lambda: (cfg, "operator"))
+    monkeypatch.setattr(hermes_tools, "GoogleSheetsClient", FakeSheets)
+    result = json.loads(hermes_tools.tool_update_store_settings(
+        store_key="padaria-centro", status_action="PAUSE", pause_reason="Sem estoque",
+        pause_start_iso="2026-12-01T12:00:00+00:00", pause_end_iso="2026-12-01T13:00:00+00:00",
+        tenant_key="padaria-a",
+    ))
+    assert result["ok"] is True, result
+    assert result["results"][0]["outcome"] == "CONFIRMED"
+    assert FakeSheets.updates == [
+        ("Lojas", 2, 7, "PAUSE"), ("Lojas", 2, 8, "Sem estoque"),
+        ("Lojas", 2, 9, "2026-12-01T12:00:00+00:00"),
+        ("Lojas", 2, 10, "2026-12-01T13:00:00+00:00"),
+    ]
+    assert _MockPortalHandler.state["store_status"] == "PAUSE"
+    assert _MockPortalHandler.state["pause_reason"] == "Sem estoque"
+
+
 def test_99food_mock_uses_own_channel_and_store_capability(tmp_path: Path, mock_portal: str) -> None:
     cfg = replace(
         _make_playwright_config(tmp_path), default_sync_mode="AUTO_APPLY",
@@ -642,6 +917,42 @@ def test_external_selectors_require_version_and_homologation(tmp_path: Path) -> 
     path.write_text(json.dumps({"version": 2, "channels": {}}), encoding="utf-8")
     with pytest.raises(ValueError, match="version=1"):
         get_portal_selectors("99FOOD", str(path))
+
+
+def test_real_portal_doctor_gate_is_checked_without_storage(tmp_path: Path) -> None:
+    from ifood.portal_doctor import approve_selectors_file
+
+    selectors_path = tmp_path / "selectors.json"
+    selectors_path.write_text(json.dumps({"version": 1, "channels": {"IFOOD": {
+        "channel": "IFOOD", "validated_real_portal": False, "notes": "",
+        "merchant_id_selector": "[data-merchant-id]", "merchant_id_attr": "data-merchant-id",
+        "prep_time_input": "[name=prep]", "prep_time_save_button": "[data-testid=save-prep]",
+    }}}, ensure_ascii=False), encoding="utf-8")
+    approve_selectors_file(selectors_path, "IFOOD", "PREP_TIME", "operator", {
+        "passed": True, "identity_match": True, "dom_signature": "dom-hash",
+    })
+    cfg = replace(
+        _make_playwright_config(tmp_path),
+        portal_selectors_file=str(selectors_path),
+        allowed_portal_domains=("portal.ifood.com.br",),
+        allow_http_for_tests=False,
+    )
+    executor = PlaywrightStoreExecutor(cfg, storage=None)
+    store = SheetStoreConfig(
+        store_key="loja", channel=StoreChannel.IFOOD, merchant_id=MERCHANT_1,
+        portal_url="https://portal.ifood.com.br/operacao",
+    )
+    assert executor.storage is None
+    assert executor._doctor_approval_error(
+        store=store, domain=ChangeDomain.PREP_TIME,
+        validated_url=store.portal_url,
+    ) is None
+    approval_path = tmp_path / "ifood_prep_time_doctor_approval.json"
+    approval_path.unlink()
+    assert executor._doctor_approval_error(
+        store=store, domain=ChangeDomain.PREP_TIME,
+        validated_url=store.portal_url,
+    ) is not None
 
 
 def test_anota_ai_mock_uses_own_channel_and_store_capability(tmp_path: Path, mock_portal: str) -> None:
@@ -750,6 +1061,36 @@ def test_playwright_write_divergent_marks_uncertain_and_locks_further_attempts(
         write_back=False,
     )
     assert repeated["results"][0]["outcome"] == SyncOutcome.UNCERTAIN.value
+
+
+def test_playwright_timeout_after_send_is_uncertain_and_blocks_retry(
+    tmp_path: Path, mock_portal: str,
+) -> None:
+    _MockPortalHandler.state["timeout_on_save"] = True
+    cfg = _make_playwright_config(tmp_path)
+    storage = SyncStorage(cfg.db_path)
+    engine = SyncEngine(cfg, storage=storage)
+    snapshot = parse_sheet_snapshot(
+        stores_rows=[{"store_key": "timeout-store", "merchant_id": MERCHANT_1,
+                      "store_name": "Padaria Centro", "execution_mode": "PLAYWRIGHT_ONLY",
+                      "portal_url": f"{mock_portal}/portal"}],
+        catalog_rows=[],
+        tenant_key="padaria-timeout",
+    )
+    snapshot.stores["timeout-store"].store.prep_time_minutes = 35
+    planned = engine.process_snapshot(snapshot=snapshot, trigger_source="TEST",
+                                      actor_id="operator", tenant_key="padaria-timeout",
+                                      write_back=False)
+    proposal_id = planned["results"][0]["proposal_id"]
+    confirmed = engine.confirm_proposal(proposal_id=proposal_id, actor_id="operator",
+                                        tenant_key="padaria-timeout", write_back=False)
+    assert confirmed["execution"]["outcome"] == SyncOutcome.UNCERTAIN.value
+    assert _MockPortalHandler.state["prep_time_minutes"] == "35"
+    assert storage.get_proposal(proposal_id, tenant_key="padaria-timeout")["status"] == "UNCERTAIN"
+    repeated = engine.process_snapshot(snapshot=snapshot, trigger_source="TEST",
+                                       actor_id="operator", tenant_key="padaria-timeout",
+                                       write_back=False)
+    assert repeated["results"][0]["outcome"] == SyncOutcome.UNCERTAIN.value
     assert repeated["results"][0]["proposal_id"] == proposal_id
 
 
@@ -758,16 +1099,68 @@ def test_playwright_dry_run_fills_without_saving(tmp_path: Path, mock_portal: st
     storage = SyncStorage(cfg.db_path)
     store = SheetStoreConfig(store_key="dry", merchant_id=MERCHANT_1,
                              portal_url=f"{mock_portal}/portal")
-    from ifood.write_policy import approve_write
-    approve_write(capability="prep_time", merchant_id=MERCHANT_1,
-                  payload={"prep_time_minutes": 35}, actor_id="operator", ttl_seconds=120)
-    result = PlaywrightStoreExecutor(cfg, storage=storage).execute_domain_update(
-        store=store, domain=ChangeDomain.PREP_TIME,
-        proposed_payload={"prep_time_minutes": 35},
-    )
+    from ifood.write_policy import approved_execution
+    with approved_execution(execution_id="dry-run", merchant_id=MERCHANT_1,
+                            channel="IFOOD", domain=ChangeDomain.PREP_TIME,
+                            payload={"prep_time_minutes": 35}, actor_id="operator"):
+        result = PlaywrightStoreExecutor(cfg, storage=storage).execute_domain_update(
+            store=store, domain=ChangeDomain.PREP_TIME,
+            proposed_payload={"prep_time_minutes": 35},
+        )
     assert result["outcome"] == "DRY_RUN_PENDING_APPROVAL", result
     assert _MockPortalHandler.state["prep_time_minutes"] == "20"
     assert Path(result["observed"]["screenshot"]).exists()
+
+
+def test_playwright_catalog_ambiguous_selector_blocks(tmp_path: Path, mock_portal: str) -> None:
+    _MockPortalHandler.state["duplicate_price_field"] = True
+    cfg = _make_playwright_config(tmp_path)
+    store = SheetStoreConfig(store_key="ambiguous", merchant_id=MERCHANT_1,
+                             portal_url=f"{mock_portal}/portal")
+    result = PlaywrightStoreExecutor(cfg).read_domain_state(
+        store=store, domain=ChangeDomain.CATALOG,
+        desired_payload=[{"item_id": "item-1", "price_cents": 3490, "available": True}],
+    )
+    assert result["observed"] is False
+    assert "ambíguo" in result["reason"] or "ausente" in result["reason"]
+
+
+def test_playwright_read_kill_switch_blocks_navigation(tmp_path: Path):
+    cfg = replace(_make_playwright_config(tmp_path),
+                  playwright_kill_switch_domains=frozenset({"CATALOG"}))
+    store = SheetStoreConfig(store_key="kill-read", merchant_id=MERCHANT_1,
+                             portal_url="http://127.0.0.1:5089/portal")
+    result = PlaywrightStoreExecutor(cfg).read_domain_state(
+        store=store, domain=ChangeDomain.CATALOG, desired_payload=[])
+    assert result["outcome"] == SyncOutcome.BLOCKED_GUARDRAIL.value
+
+
+def test_opening_hours_dry_run_supported(tmp_path: Path):
+    cfg = replace(_make_playwright_config(tmp_path), playwright_dry_run_required=True)
+
+    class Locator:
+        def __init__(self):
+            self.value = ""
+
+        def fill(self, value):
+            self.value = value
+
+    class Page:
+        def __init__(self):
+            self.loc = Locator()
+
+        def locator(self, _selector):
+            return self.loc
+
+    page = Page()
+    executor = PlaywrightStoreExecutor(cfg)
+    prepared = executor._dry_run_fill(
+        page=page, domain=ChangeDomain.OPENING_HOURS, current_observed=[],
+        proposed_payload=[{"dayOfWeek": "MONDAY", "start": "09:00:00", "duration": 540}],
+        selectors=get_portal_selectors("IFOOD", mock_portal=True),
+    )
+    assert prepared == ["opening_hours"]
+    assert "MONDAY" in page.loc.value
 
 
 def test_playwright_kill_switch_blocks_before_navigation(tmp_path: Path) -> None:

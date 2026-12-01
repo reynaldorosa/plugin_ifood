@@ -22,6 +22,7 @@ _WRITE_CAPABILITIES = frozenset(
         "store_open",
         "catalog_price",
         "catalog_availability",
+        "catalog_description",
         "prep_time",
     }
 )
@@ -204,6 +205,7 @@ class Config:
     playwright_kill_switch_channels: frozenset[str] = frozenset()
     playwright_kill_switch_domains: frozenset[str] = frozenset()
     playwright_dry_run_required: bool = False
+    playwright_dry_run_approved: frozenset[str] = frozenset()
     tenants_file: str = ""
     tenants_json: str = ""
     tenants: dict[str, TenantConfig] = field(default_factory=dict)
@@ -348,6 +350,7 @@ class Config:
             playwright_kill_switch_channels=frozenset(x.strip().upper() for x in os.getenv("IFOOD_LOJA_PLAYWRIGHT_DISABLED_CHANNELS", "").split(",") if x.strip()),
             playwright_kill_switch_domains=frozenset(x.strip().upper() for x in os.getenv("IFOOD_LOJA_PLAYWRIGHT_DISABLED_DOMAINS", "").split(",") if x.strip()),
             playwright_dry_run_required=os.getenv("IFOOD_LOJA_PLAYWRIGHT_DRY_RUN_REQUIRED", "false").strip().lower() not in {"0", "false", "no"},
+            playwright_dry_run_approved=frozenset(x.strip() for x in os.getenv("IFOOD_LOJA_PLAYWRIGHT_DRY_RUN_APPROVED", "").split(",") if x.strip()),
             tenants_file=tenants_file,
             tenants_json=tenants_json,
             tenants=tenants,

@@ -46,6 +46,7 @@ class SyncOutcome(StrEnum):
     UNSUPPORTED = "UNSUPPORTED"
     ERROR = "ERROR"
     UNCERTAIN = "UNCERTAIN"
+    DRIFT_DETECTED = "DRIFT_DETECTED"
 
 
 class BackendUsed(StrEnum):
