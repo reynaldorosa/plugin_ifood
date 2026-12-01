@@ -197,7 +197,7 @@ export function IfoodStorePage() {
   const proposals = ov?.proposals || [];
   const events = ov?.audit_events || [];
   const snaps = ov?.snapshots || [];
-  const allSessions = (ov?.portal_sessions || {}) as Record<string, Record<string, { state?: string; last_error?: string | null }>>;
+  const allSessions = (ov?.portal_sessions || {}) as Record<string, Record<string, { state?: string; last_error?: string | null; expires_at?: string | null; metrics?: Record<string, number> }>>;
   const sessions = allSessions[tenant] || (ov?.tenant_key ? allSessions[ov.tenant_key] : undefined) || Object.values(allSessions)[0] || {};
   const pending = proposals.filter((p) => p.status === 'PENDING' || p.status === 'BLOCKED');
   const uncertain = proposals.filter((p) => p.status === 'UNCERTAIN');
@@ -419,7 +419,7 @@ export function IfoodStorePage() {
                     <KvRow
                       key={ch}
                       label={CHANNEL[ch] || ch}
-                      value={`${st}${s.last_error ? ` · ${s.last_error}` : ''}`}
+                      value={`${st}${s.expires_at ? ` · expira ${s.expires_at}` : ''}${s.metrics ? ` · leituras ${s.metrics.reads || 0}, escritas ${s.metrics.writes || 0}, divergências ${s.metrics.divergences || 0}` : ''}${s.last_error ? ` · ${s.last_error}` : ''}`}
                       tone={isOk ? 'is-ok' : 'is-warn'}
                     />
                   );
@@ -432,10 +432,22 @@ export function IfoodStorePage() {
               <div className="ifood-kv-list">
                 <KvRow label="Lotes registrados" value={String(snaps.length)} />
                 <KvRow
-                  label="Poller"
-                  value={ov?.sheets_poller?.last_summary || pollerRuntime}
+                  label="Última consulta do sensor"
+                  value={ov?.sheets_poller?.last_error || ov?.sheets_poller?.last_summary || 'Sem consulta registrada'}
                   tone={ov?.sheets_poller?.last_error ? 'is-warn' : 'is-muted'}
                 />
+                <KvRow label="Último sucesso" value={when(ov?.sheets_poller?.last_success_at)} />
+                {(ov?.sheets_poller?.consecutive_failures ?? 0) > 0 ? (
+                  <KvRow label="Falhas consecutivas" value={String(ov?.sheets_poller?.consecutive_failures)} tone="is-warn" />
+                ) : null}
+                <KvRow label="Última tentativa" value={when(ov?.sheets_poller?.last_attempt_at)} />
+                <KvRow label="Próxima tentativa" value={when(ov?.sheets_poller?.next_retry_at)} />
+                {ov?.sheets_poller?.last_duration_ms != null ? (
+                  <KvRow label="Duração do último ciclo" value={`${ov.sheets_poller.last_duration_ms} ms`} />
+                ) : null}
+                {(ov?.sheets_poller?.total_failures ?? 0) > 0 ? (
+                  <KvRow label="Falhas acumuladas" value={String(ov?.sheets_poller?.total_failures)} tone="is-warn" />
+                ) : null}
                 <KvRow label="Eventos de auditoria" value={String(events.length)} />
               </div>
             </div>

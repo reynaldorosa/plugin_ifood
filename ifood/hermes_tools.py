@@ -148,7 +148,7 @@ def tool_confirm_proposal(
         )
         return json.dumps({"ok": True, "data": res}, ensure_ascii=False)
     except Exception as exc:
-        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return json.dumps({"ok": False, "error": _safe_error(exc)}, ensure_ascii=False)
 
 
 def tool_reject_proposal(
@@ -167,7 +167,7 @@ def tool_reject_proposal(
         )
         return json.dumps({"ok": True, "data": res}, ensure_ascii=False)
     except Exception as exc:
-        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return json.dumps({"ok": False, "error": _safe_error(exc)}, ensure_ascii=False)
 
 
 def tool_import_anota_ai_menu(store_key: str = "loja-anota-ai") -> str:
@@ -190,7 +190,7 @@ def tool_import_anota_ai_menu(store_key: str = "loja-anota-ai") -> str:
             ensure_ascii=False,
         )
     except Exception as exc:
-        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return json.dumps({"ok": False, "error": _safe_error(exc)}, ensure_ascii=False)
 
 
 TOOL_SPECS: list[dict[str, Any]] = [
@@ -285,3 +285,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "handler": tool_import_anota_ai_menu,
     },
 ]
+
+
+def _safe_error(exc: Exception) -> str:
+    # Mensagens de ValueError são nossas; as demais podem conter URL/segredos externos.
+    return str(exc) if isinstance(exc, ValueError) else type(exc).__name__

@@ -44,6 +44,12 @@ def test_dashboard_bundle_renders_desktop_and_mobile_without_errors() -> None:
                 "write_capabilities": [],
                 "sheets_poller_runtime": {"state": "DISABLED"},
         },
+        "sheets_poller": {
+            "last_success_at": "2026-11-19T12:00:00Z",
+            "last_error": "Falha de reconciliação (TimeoutError).",
+            "consecutive_failures": 3,
+            "last_summary": None,
+        },
         "snapshots": [
             {
                 "store_key": "loja-centro",
@@ -229,6 +235,8 @@ def test_dashboard_bundle_renders_desktop_and_mobile_without_errors() -> None:
                 assert "política de escrita" in body_text.lower()
                 assert "sessões dos portais" in body_text.lower()
                 assert "último lote" in body_text.lower()
+                assert "Falha de reconciliação (TimeoutError)." in body_text
+                assert "Falhas consecutivas" in body_text
                 assert "Confirmar e Aplicar" not in body_text
                 assert page.evaluate("window.__LAST_FETCH_OPTIONS__?.allowUnauthorized === true")
 
@@ -236,6 +244,9 @@ def test_dashboard_bundle_renders_desktop_and_mobile_without_errors() -> None:
                     "document.documentElement.scrollWidth > document.documentElement.clientWidth + 2"
                 )
                 assert not overflow_overview, f"Overflow horizontal na Visão geral em {width}x{height}"
+                if (width, height) in {(1440, 900), (390, 844)}:
+                    preview = ROOT / "previews" / f"dashboard-overview-{width}x{height}.png"
+                    page.screenshot(path=str(preview), full_page=True)
 
                 # Navega para a aba Fila de mudanças e verifica o modelo novo (sem Confirmar/Aplicar)
                 page.locator("button", has_text="Fila de mudanças (1)").click()

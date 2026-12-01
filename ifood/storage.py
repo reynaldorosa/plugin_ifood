@@ -77,7 +77,11 @@ CREATE TABLE IF NOT EXISTS sheets_poller_status (
     last_success_at TEXT,
     last_error TEXT,
     consecutive_failures INTEGER NOT NULL DEFAULT 0,
-    last_summary TEXT
+    last_summary TEXT,
+    last_attempt_at TEXT,
+    last_duration_ms INTEGER,
+    next_retry_at TEXT,
+    total_failures INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS audit_events (
@@ -102,6 +106,8 @@ CREATE TABLE IF NOT EXISTS portal_session_status (
     state TEXT NOT NULL,
     last_error TEXT,
     updated_at TEXT NOT NULL,
+    expires_at TEXT,
+    metrics_json TEXT NOT NULL DEFAULT '{}',
     PRIMARY KEY (tenant_key, channel)
 );
 
@@ -253,6 +259,21 @@ def _migrate_poller_status_if_needed(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE sheets_poller_status_new RENAME TO sheets_poller_status")
 
 
+_POLLER_HEALTH_COLUMNS = (
+    ("last_attempt_at", "TEXT"),
+    ("last_duration_ms", "INTEGER"),
+    ("next_retry_at", "TEXT"),
+    ("total_failures", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+def _migrate_poller_health_columns(conn: sqlite3.Connection) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(sheets_poller_status)")}
+    for name, decl in _POLLER_HEALTH_COLUMNS:
+        if name not in cols:
+            conn.execute(f"ALTER TABLE sheets_poller_status ADD COLUMN {name} {decl}")
+
+
 class SyncStorage:
     """Repositório SQLite WAL para estado de sincronização, propostas e auditoria isolado por tenant."""
 
@@ -262,6 +283,12 @@ class SyncStorage:
             conn.executescript(SCHEMA_SQL)
             _migrate_snapshots_table_if_needed(conn)
             _migrate_poller_status_if_needed(conn)
+            _migrate_poller_health_columns(conn)
+            session_columns = {row[1] for row in conn.execute("PRAGMA table_info(portal_session_status)")}
+            if "expires_at" not in session_columns:
+                conn.execute("ALTER TABLE portal_session_status ADD COLUMN expires_at TEXT")
+            if "metrics_json" not in session_columns:
+                conn.execute("ALTER TABLE portal_session_status ADD COLUMN metrics_json TEXT NOT NULL DEFAULT '{}'")
             for tbl in (
                 "proposals",
                 "audit_events",
@@ -803,19 +830,29 @@ class SyncStorage:
         last_error: str | None,
         consecutive_failures: int,
         last_summary: str | None,
+        last_attempt_at: str | None = None,
+        last_duration_ms: int | None = None,
+        next_retry_at: str | None = None,
     ) -> None:
         tenant = _require_tenant_key(tenant_key)
+        failed = 1 if last_error else 0
         with connection_scope(self.db_path) as conn:
             conn.execute(
                 """INSERT INTO sheets_poller_status
-                   (tenant_key, last_success_at, last_error, consecutive_failures, last_summary)
-                   VALUES (?, ?, ?, ?, ?)
+                   (tenant_key, last_success_at, last_error, consecutive_failures, last_summary,
+                    last_attempt_at, last_duration_ms, next_retry_at, total_failures)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(tenant_key) DO UPDATE SET
                      last_success_at=excluded.last_success_at,
                      last_error=excluded.last_error,
                      consecutive_failures=excluded.consecutive_failures,
-                     last_summary=excluded.last_summary""",
-                (tenant, last_success_at, last_error, max(0, consecutive_failures), last_summary),
+                     last_summary=excluded.last_summary,
+                     last_attempt_at=excluded.last_attempt_at,
+                     last_duration_ms=excluded.last_duration_ms,
+                     next_retry_at=excluded.next_retry_at,
+                     total_failures=sheets_poller_status.total_failures + excluded.total_failures""",
+                (tenant, last_success_at, last_error, max(0, consecutive_failures), last_summary,
+                 last_attempt_at, last_duration_ms, next_retry_at, failed),
             )
 
     def get_poller_status(self, tenant_key: str | None = None) -> dict[str, Any]:
@@ -832,6 +869,10 @@ class SyncStorage:
                 "last_error": None,
                 "consecutive_failures": 0,
                 "last_summary": None,
+                "last_attempt_at": None,
+                "last_duration_ms": None,
+                "next_retry_at": None,
+                "total_failures": 0,
             }
         return dict(row)
 
@@ -842,6 +883,8 @@ class SyncStorage:
         channel: str,
         state: str,
         last_error: str | None = None,
+        expires_at: str | None = None,
+        metric: str | None = None,
     ) -> dict[str, Any]:
         tenant = _require_tenant_key(tenant_key)
         channel_key = (channel or "").strip().upper()
@@ -851,14 +894,17 @@ class SyncStorage:
         with connection_scope(self.db_path) as conn:
             conn.execute(
                 """
-                INSERT INTO portal_session_status (tenant_key, channel, state, last_error, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO portal_session_status (tenant_key, channel, state, last_error, updated_at, expires_at, metrics_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(tenant_key, channel) DO UPDATE SET
                     state = excluded.state,
                     last_error = excluded.last_error,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    expires_at = COALESCE(excluded.expires_at, portal_session_status.expires_at),
+                    metrics_json = excluded.metrics_json
                 """,
-                (tenant, channel_key, state, last_error, now),
+                (tenant, channel_key, state, last_error, now, expires_at,
+                 json.dumps(self._updated_portal_metrics(conn, tenant, channel_key, metric), ensure_ascii=False)),
             )
         return {
             "tenant_key": tenant,
@@ -866,7 +912,16 @@ class SyncStorage:
             "state": state,
             "last_error": last_error,
             "updated_at": now,
+            "expires_at": expires_at,
         }
+
+    @staticmethod
+    def _updated_portal_metrics(conn, tenant: str, channel: str, metric: str | None) -> dict[str, int]:
+        row = conn.execute("SELECT metrics_json FROM portal_session_status WHERE tenant_key=? AND channel=?", (tenant, channel)).fetchone()
+        metrics = json.loads(row[0]) if row else {}
+        if metric:
+            metrics[metric] = int(metrics.get(metric, 0)) + 1
+        return metrics
 
     def list_portal_session_status(
         self, tenant_key: str | None = None
@@ -875,14 +930,14 @@ class SyncStorage:
         with connection_scope(self.db_path) as conn:
             rows = conn.execute(
                 """
-                SELECT tenant_key, channel, state, last_error, updated_at
+                SELECT tenant_key, channel, state, last_error, updated_at, expires_at, metrics_json
                 FROM portal_session_status
                 WHERE tenant_key = ?
                 ORDER BY channel ASC
                 """,
                 (tenant,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [{**dict(row), "metrics": json.loads(row["metrics_json"] or "{}") } for row in rows]
 
     def claim_webhook_delivery(
         self,

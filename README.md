@@ -69,6 +69,12 @@ O fluxo de leitura, proposta, execução e releitura foi implementado e testado 
 - Playwright continua bloqueado sem domínio validado, identidade e estado atual verificado.
 - A configuração aceita CDP local ou `user_data_dir`, mas isso não comprova que uma sessão real funciona. É necessário mapear os seletores reais e validar o read-back antes de habilitar escrita.
 
+### Doctor e gate de homologação
+
+`python -m ifood.portal_doctor --help` mostra os parâmetros. Primeiro crie um mapa `version: 1` com os seletores copiados do relatório de candidatos, rode o doctor com CDP local e identidade do merchant. O doctor grava apenas relatório JSON textual; não clica em botões nem lê conteúdo de campos de formulário. Após revisar o relatório, `--approve-file --approve-by "responsável"` marca somente canal/domínio testado e grava `*_doctor_approval.json` com hashes do DOM e do mapa. O executor bloqueia mapas sem essa evidência ou cujo hash mudou. Mudança na assinatura do DOM bloqueia novas escritas e emite alerta no Telegram quando configurado.
+
+Kill switches imediatos: `IFOOD_LOJA_PLAYWRIGHT_DISABLED_CHANNELS=IFOOD` e `IFOOD_LOJA_PLAYWRIGHT_DISABLED_DOMAINS=PREP_TIME`. Para exigir preenchimento prévio sem salvar, defina `IFOOD_LOJA_PLAYWRIGHT_DRY_RUN_REQUIRED=true`; será gravada captura local em `.data/ifood-loja/playwright-evidence` e uma auditoria `DRY_RUN_PENDING_APPROVAL`. O orçamento do executor Playwright usa `IFOOD_LOJA_MAX_AUTO_WRITES_PER_MINUTE` por loja. Sessões exibem métricas de leituras, escritas, divergências/drift e expiração se a coluna estiver informada.
+
 Sem API e sem adaptador real validado, faça a alteração manualmente no Portal do Parceiro. Uma proposta com `Estado Atual` nulo não representa um diff verificado e não pode ser aprovada para escrita.
 
 Variáveis que o código reconhece para a futura integração do navegador:

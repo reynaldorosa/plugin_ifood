@@ -302,13 +302,19 @@ function IfoodStorePage() {
                         const s = sessions[ch] || (ch === '99FOOD' ? sessions['NINETY_NINE'] : undefined) || {};
                         const st = s.state || 'não configurado';
                         const isOk = ['OK', 'CONFIGURED'].includes(String(st).toUpperCase());
-                        return (hermesReact_1.React.createElement(KvRow, { key: ch, label: CHANNEL[ch] || ch, value: `${st}${s.last_error ? ` · ${s.last_error}` : ''}`, tone: isOk ? 'is-ok' : 'is-warn' }));
+                        return (hermesReact_1.React.createElement(KvRow, { key: ch, label: CHANNEL[ch] || ch, value: `${st}${s.expires_at ? ` · expira ${s.expires_at}` : ''}${s.metrics ? ` · leituras ${s.metrics.reads || 0}, escritas ${s.metrics.writes || 0}, divergências ${s.metrics.divergences || 0}` : ''}${s.last_error ? ` · ${s.last_error}` : ''}`, tone: isOk ? 'is-ok' : 'is-warn' }));
                     }))),
                 hermesReact_1.React.createElement("div", { className: "ifood-section-card" },
                     hermesReact_1.React.createElement("h2", { className: "ifood-section-title" }, "\u00DAltimo lote"),
                     hermesReact_1.React.createElement("div", { className: "ifood-kv-list" },
                         hermesReact_1.React.createElement(KvRow, { label: "Lotes registrados", value: String(snaps.length) }),
-                        hermesReact_1.React.createElement(KvRow, { label: "Poller", value: ov?.sheets_poller?.last_summary || pollerRuntime, tone: ov?.sheets_poller?.last_error ? 'is-warn' : 'is-muted' }),
+                        hermesReact_1.React.createElement(KvRow, { label: "\u00DAltima consulta do sensor", value: ov?.sheets_poller?.last_error || ov?.sheets_poller?.last_summary || 'Sem consulta registrada', tone: ov?.sheets_poller?.last_error ? 'is-warn' : 'is-muted' }),
+                        hermesReact_1.React.createElement(KvRow, { label: "\u00DAltimo sucesso", value: when(ov?.sheets_poller?.last_success_at) }),
+                        (ov?.sheets_poller?.consecutive_failures ?? 0) > 0 ? (hermesReact_1.React.createElement(KvRow, { label: "Falhas consecutivas", value: String(ov?.sheets_poller?.consecutive_failures), tone: "is-warn" })) : null,
+                        hermesReact_1.React.createElement(KvRow, { label: "\u00DAltima tentativa", value: when(ov?.sheets_poller?.last_attempt_at) }),
+                        hermesReact_1.React.createElement(KvRow, { label: "Pr\u00F3xima tentativa", value: when(ov?.sheets_poller?.next_retry_at) }),
+                        ov?.sheets_poller?.last_duration_ms != null ? (hermesReact_1.React.createElement(KvRow, { label: "Dura\u00E7\u00E3o do \u00FAltimo ciclo", value: `${ov.sheets_poller.last_duration_ms} ms` })) : null,
+                        (ov?.sheets_poller?.total_failures ?? 0) > 0 ? (hermesReact_1.React.createElement(KvRow, { label: "Falhas acumuladas", value: String(ov?.sheets_poller?.total_failures), tone: "is-warn" })) : null,
                         hermesReact_1.React.createElement(KvRow, { label: "Eventos de auditoria", value: String(events.length) }))))) : null,
             tab === 'changes' ? (hermesReact_1.React.createElement("section", { className: "ifood-stack" }, proposals.length === 0 ? (hermesReact_1.React.createElement("div", { className: "ifood-section-card" },
                 hermesReact_1.React.createElement("p", { className: "ifood-empty" }, "Nenhuma mudan\u00E7a registrada. Editar a planilha cria a mudan\u00E7a; ela aparece aqui aplicada ou com o motivo do bloqueio."))) : (proposals.map((p) => (hermesReact_1.React.createElement("article", { className: "ifood-section-card ifood-proposal-card", key: p.proposal_id },

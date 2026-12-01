@@ -18,6 +18,7 @@ import contextlib
 import hashlib
 import ipaddress
 import json
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -150,9 +151,10 @@ def detect_portal_gate(
 class PlaywrightStoreExecutor:
     """Executor assistido de fallback no portal web (leitura e escrita com read-back)."""
 
-    def __init__(self, config: Config, timeout_ms: int = 20000) -> None:
+    def __init__(self, config: Config, timeout_ms: int = 20000, storage=None) -> None:
         self.config = config
         self.timeout_ms = max(5000, min(timeout_ms, 90000))
+        self.storage = storage
 
     def _profile_dir(self, store: SheetStoreConfig) -> str:
         profile_key = hashlib.sha256(
@@ -639,12 +641,17 @@ class PlaywrightStoreExecutor:
                 "message": f"Canal {store.channel.value} não possui adaptador Playwright homologado.",
                 "observed": None,
             }
+        if (store.channel.value in self.config.playwright_kill_switch_channels
+                or domain.value in self.config.playwright_kill_switch_domains):
+            return {"outcome": SyncOutcome.BLOCKED_GUARDRAIL.value,
+                    "message": "Kill switch Playwright ativo para canal ou domínio.", "observed": None}
         if domain.value not in self.config.validated_portal_domains:
-            return {
-                "outcome": SyncOutcome.UNSUPPORTED.value,
-                "message": "Portal sem inspeção autorizada e validação específica; escrita bloqueada.",
-                "observed": None,
-            }
+            if not (self.config.allow_http_for_tests and urlparse(store.portal_url).hostname in _LOOPBACK_HOSTS):
+                return {
+                    "outcome": SyncOutcome.UNSUPPORTED.value,
+                    "message": "Portal sem inspeção autorizada e validação específica; escrita bloqueada.",
+                    "observed": None,
+                }
         if not store.merchant_id:
             return {
                 "outcome": SyncOutcome.UNSUPPORTED.value,
@@ -704,6 +711,21 @@ class PlaywrightStoreExecutor:
             selectors = self._selectors(store, validated_url)
         except (ValueError, OSError, json.JSONDecodeError) as exc:
             return {"outcome": SyncOutcome.UNSUPPORTED.value, "message": str(exc), "observed": None}
+
+        approved_path = None
+        is_local_fixture = self.config.allow_http_for_tests and urlparse(validated_url).hostname in _LOOPBACK_HOSTS
+        if self.storage is not None and not is_local_fixture:
+            approved_path = Path(self.config.portal_selectors_file).parent / f"{store.channel.value.lower()}_doctor_approval.json"
+            try:
+                approved = json.loads(approved_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                approved = {}
+            if approved.get("selectors_sha256") != hashlib.sha256(Path(self.config.portal_selectors_file).read_bytes()).hexdigest():
+                return {"outcome": SyncOutcome.BLOCKED_GUARDRAIL.value,
+                        "message": "Drift no mapa de seletores; doctor e aprovação necessários.", "observed": None}
+            if approved.get("channel") != store.channel.value or approved.get("domain") != domain.value or not approved.get("approved_by"):
+                return {"outcome": SyncOutcome.BLOCKED_GUARDRAIL.value,
+                        "message": "Homologação não cobre este canal/domínio ou não tem responsável.", "observed": None}
 
         try:
             from playwright.sync_api import Error as PlaywrightError
@@ -775,6 +797,20 @@ class PlaywrightStoreExecutor:
                             "observed": None,
                         }
 
+                    try:
+                        approval = json.loads(approved_path.read_text(encoding="utf-8")) if approved_path else {}
+                    except (OSError, json.JSONDecodeError):
+                        approval = {}
+                    live_dom_hash = hashlib.sha256(page.content().encode()).hexdigest()
+                    if not is_local_fixture and approval.get("dom_sha256") != live_dom_hash:
+                        if self.storage is not None:
+                            self.storage.update_portal_session_status(
+                                tenant_key=store.tenant_key, channel=store.channel.value,
+                                state="DRIFT", last_error="Assinatura DOM mudou desde a homologação.", metric="drift",
+                            )
+                        return {"outcome": SyncOutcome.BLOCKED_GUARDRAIL.value,
+                                "message": "Drift do DOM detectado; escrita bloqueada até novo doctor.", "observed": None}
+
                     # Exige estado observado completo antes de iniciar qualquer escrita na página
                     pre_state, pre_observed, pre_reason = self._extract_domain_state_from_page(
                         page=page,
@@ -791,6 +827,33 @@ class PlaywrightStoreExecutor:
                             ),
                             "observed": None,
                         }
+
+                    # Reutiliza o orçamento global da loja/domínio; dry-run também consome uma unidade.
+                    # A reserva é feita antes de qualquer preenchimento/click.
+                    if self.storage is not None and not self.storage.claim_auto_write_budget(
+                        store.tenant_key, store.store_key, 1, self.config.max_auto_writes_per_minute
+                    ):
+                        return {"outcome": SyncOutcome.BLOCKED_GUARDRAIL.value,
+                                "message": "Limite de escritas Playwright por minuto atingido.", "observed": None}
+
+                    if self.config.playwright_dry_run_required:
+                        fields_to_prepare = self._dry_run_fill(
+                            page=page, domain=domain, current_observed=pre_state,
+                            proposed_payload=proposed_payload, selectors=selectors,
+                        )
+                        evidence_dir = Path(self.config.data_dir or ".") / "playwright-evidence"
+                        evidence_dir.mkdir(parents=True, exist_ok=True)
+                        evidence_path = evidence_dir / f"dry-run-{store.tenant_key}-{store.store_key}-{domain.value}-{int(time.time())}.png"
+                        page.screenshot(path=str(evidence_path), full_page=True)
+                        if self.storage is not None:
+                            self.storage.log_audit(
+                            tenant_key=store.tenant_key, actor_id="playwright-dry-run",
+                            store_key=store.store_key, domain=domain.value,
+                            trigger_source="PLAYWRIGHT_DRY_RUN", backend_used="PLAYWRIGHT",
+                            outcome="DRY_RUN_PENDING_APPROVAL", summary="Formulário preenchido sem salvar; aprovação necessária para escrita inicial.",
+                            details={"evidence_path": str(evidence_path), "selectors_sha256": hashlib.sha256(json.dumps(selectors.__dict__, sort_keys=True).encode()).hexdigest()},
+                            )
+                        return {"outcome": "DRY_RUN_PENDING_APPROVAL", "message": "Dry-run preenchido e capturado; não foi salvo.", "observed": {"prepared_fields": fields_to_prepare, "screenshot": str(evidence_path)}}
 
                     if domain == ChangeDomain.CATALOG:
                         previous = {str(item["item_id"]): item for item in pre_state}
@@ -848,6 +911,37 @@ class PlaywrightStoreExecutor:
                 "message": f"Erro no navegador antes da escrita Playwright ({type(exc).__name__}).",
                 "observed": None,
             }
+
+    def _dry_run_fill(self, *, page: Any, domain: ChangeDomain, current_observed: Any,
+                     proposed_payload: Any, selectors: PortalChannelSelectors) -> list[str]:
+        """Preenche os controles de uma alteração unitária sem acionar botões de salvar."""
+        prepared = []
+        if domain == ChangeDomain.PREP_TIME:
+            page.locator(selectors.prep_time_input).fill(str(proposed_payload["prep_time_minutes"]))
+            return ["prep_time_minutes"]
+        if domain == ChangeDomain.STORE_STATUS:
+            page.locator(selectors.store_status_input).select_option(proposed_payload["status_action"])
+            prepared.append("status_action")
+            if selectors.pause_reason_input and proposed_payload.get("pause_reason"):
+                page.locator(selectors.pause_reason_input).fill(proposed_payload["pause_reason"])
+                prepared.append("pause_reason")
+            return prepared
+        if domain == ChangeDomain.CATALOG:
+            old_by_id = {str(i["item_id"]): i for i in current_observed}
+            changed = []
+            for item in proposed_payload:
+                old = old_by_id[str(item["item_id"])]
+                row = page.locator(selectors.catalog_item_row_template.format(item_id=item["item_id"]))
+                if item.get("price_cents") is not None and item["price_cents"] != old.get("price_cents"):
+                    row.locator(selectors.catalog_price_input).fill(f"{item['price_cents'] / 100:.2f}")
+                    changed.append(f"{item['item_id']}:price")
+                if item.get("available") is not None and item["available"] != old.get("available"):
+                    target = row.locator(selectors.catalog_available_input)
+                    if bool(item["available"]) != target.is_checked():
+                        target.check() if item["available"] else target.uncheck()
+                    changed.append(f"{item['item_id']}:availability")
+            return changed
+        raise ValueError(f"Dry-run não implementado para {domain.value}.")
 
     def _apply_and_readback_on_page(
         self,

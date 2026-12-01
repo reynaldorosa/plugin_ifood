@@ -78,6 +78,10 @@ export interface SyncOverviewResponse {
     last_error: string | null;
     consecutive_failures: number;
     last_summary: string | null;
+    last_attempt_at?: string | null;
+    last_duration_ms?: number | null;
+    next_retry_at?: string | null;
+    total_failures?: number;
   };
 }
 

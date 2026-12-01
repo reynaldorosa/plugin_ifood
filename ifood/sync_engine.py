@@ -152,7 +152,7 @@ class SyncEngine:
     def _make_playwright(self) -> PlaywrightExecutorProtocol:
         if self.playwright_factory is not None:
             return self.playwright_factory(self.config)
-        return PlaywrightStoreExecutor(self.config)
+        return PlaywrightStoreExecutor(self.config, storage=self.storage)
 
     def _make_sheets_client(self, tenant_key: str | None = None) -> GoogleSheetsClient | None:
         effective_cfg = self.config
@@ -539,6 +539,19 @@ class SyncEngine:
                 store=store, domain=domain, proposed_payload=proposed_payload
             )
             outcome_val = str(res.get("outcome") or "")
+            metric = "reads" if outcome_val == "DRY_RUN_PENDING_APPROVAL" else "writes" if outcome_val == SyncOutcome.CONFIRMED.value else "divergences" if outcome_val in {SyncOutcome.DIVERGENT.value, SyncOutcome.UNCERTAIN.value} else None
+            self.storage.update_portal_session_status(
+                tenant_key=store.tenant_key or "default", channel=store.channel.value,
+                state=("LOGIN_REQUIRED" if outcome_val == SyncOutcome.LOGIN_REQUIRED.value else
+                       "EXPIRED" if outcome_val == SyncOutcome.CAPTCHA_OR_BOT_BLOCK.value else
+                       "OK" if outcome_val in {SyncOutcome.CONFIRMED.value, "DRY_RUN_PENDING_APPROVAL"} else "ERROR"),
+                last_error=res.get("message") if outcome_val not in {SyncOutcome.CONFIRMED.value, "DRY_RUN_PENDING_APPROVAL"} else None,
+                metric=metric,
+            )
+            if outcome_val in {SyncOutcome.LOGIN_REQUIRED.value, SyncOutcome.CAPTCHA_OR_BOT_BLOCK.value} or "drift" in str(res.get("message", "")).lower():
+                notify_event(self.config, self.storage, store.tenant_key or "default",
+                             f"portal:{store.store_key}:{domain.value}:{outcome_val}",
+                             "PORTAL_ALERT", f"{store.store_key} / {store.channel.value}: {outcome_val} — {res.get('message', '')}")
             if outcome_val == SyncOutcome.CONFIRMED.value:
                 self.storage.update_portal_session_status(
                     tenant_key=store.tenant_key or "default",
@@ -1788,6 +1801,8 @@ def build_portal_session_overview(
                     "state": row["state"],
                     "last_error": row["last_error"],
                     "updated_at": row["updated_at"],
+                    "expires_at": row.get("expires_at"),
+                    "metrics": row.get("metrics", {}),
                 }
                 continue
 

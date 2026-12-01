@@ -144,4 +144,10 @@ def get_portal_selectors(
         raise ValueError(f"Campos ou homologação dos seletores de {key} inválidos.")
     if any(not isinstance(value, str) for name, value in entry.items() if name != "validated_real_portal"):
         raise ValueError(f"Seletores de {key} devem ser textos.")
+    if entry.get("validated_real_portal") is True:
+        from ifood.portal_doctor import validate_selectors_file
+
+        mapped = validate_selectors_file(selectors_file)
+        if key not in mapped:
+            raise ValueError(f"Mapa homologado de {key} ausente.")
     return PortalChannelSelectors(**entry)

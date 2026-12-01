@@ -46,6 +46,9 @@ class _MockPortalHandler(BaseHTTPRequestHandler):
         "ignore_writes": False,
         "omit_price_field": False,
         "second_item": False,
+        "duplicate_price_field": False,
+        "dom_version": 1,
+        "delay_after_save": False,
     }
 
     def log_message(self, format: str, *args) -> None:
@@ -81,6 +84,8 @@ class _MockPortalHandler(BaseHTTPRequestHandler):
                 if self.state.get("omit_price_field")
                 else f'<input data-hermes-field="price_brl" value="{self.state["price_brl"]}" />'
             )
+            if self.state.get("duplicate_price_field"):
+                price_input_html += f'<input data-hermes-field="price_brl" value="{self.state["price_brl"]}" />'
             second_html = ""
             if self.state.get("second_item"):
                 second_checked = "checked" if self.state.get("second_available", True) else ""
@@ -95,6 +100,7 @@ class _MockPortalHandler(BaseHTTPRequestHandler):
             html = f"""
             <html>
               <head><title>Portal Parceiro Mock</title></head>
+              <meta name="dom-version" content="{self.state.get('dom_version', 1)}" />
               <body>
                 <div data-hermes-merchant-id="{self.state['merchant_id']}"
                      data-hermes-store-name="{self.state['store_name']}"></div>
@@ -154,6 +160,9 @@ def mock_portal():
             "second_item": False,
             "second_price_brl": "12.00",
             "second_available": True,
+            "duplicate_price_field": False,
+            "dom_version": 1,
+            "delay_after_save": False,
         }
     )
     server = ThreadingHTTPServer(("127.0.0.1", 0), _MockPortalHandler)
@@ -742,6 +751,49 @@ def test_playwright_write_divergent_marks_uncertain_and_locks_further_attempts(
     )
     assert repeated["results"][0]["outcome"] == SyncOutcome.UNCERTAIN.value
     assert repeated["results"][0]["proposal_id"] == proposal_id
+
+
+def test_playwright_dry_run_fills_without_saving(tmp_path: Path, mock_portal: str) -> None:
+    cfg = replace(_make_playwright_config(tmp_path), playwright_dry_run_required=True)
+    storage = SyncStorage(cfg.db_path)
+    store = SheetStoreConfig(store_key="dry", merchant_id=MERCHANT_1,
+                             portal_url=f"{mock_portal}/portal")
+    from ifood.write_policy import approve_write
+    approve_write(capability="prep_time", merchant_id=MERCHANT_1,
+                  payload={"prep_time_minutes": 35}, actor_id="operator", ttl_seconds=120)
+    result = PlaywrightStoreExecutor(cfg, storage=storage).execute_domain_update(
+        store=store, domain=ChangeDomain.PREP_TIME,
+        proposed_payload={"prep_time_minutes": 35},
+    )
+    assert result["outcome"] == "DRY_RUN_PENDING_APPROVAL", result
+    assert _MockPortalHandler.state["prep_time_minutes"] == "20"
+    assert Path(result["observed"]["screenshot"]).exists()
+
+
+def test_playwright_kill_switch_blocks_before_navigation(tmp_path: Path) -> None:
+    cfg = replace(_make_playwright_config(tmp_path),
+                 playwright_kill_switch_channels=frozenset({"IFOOD"}))
+    store = SheetStoreConfig(store_key="kill", merchant_id=MERCHANT_1,
+                             portal_url="https://portal.ifood.com.br")
+    result = PlaywrightStoreExecutor(cfg).execute_domain_update(
+        store=store, domain=ChangeDomain.PREP_TIME,
+        proposed_payload={"prep_time_minutes": 30},
+    )
+    assert result["outcome"] == SyncOutcome.BLOCKED_GUARDRAIL.value
+
+
+def test_playwright_rate_limit_blocks_second_attempt(tmp_path: Path, mock_portal: str) -> None:
+    cfg = replace(_make_playwright_config(tmp_path), max_auto_writes_per_minute=1)
+    storage = SyncStorage(cfg.db_path)
+    store = SheetStoreConfig(store_key="rate", merchant_id=MERCHANT_1,
+                             portal_url=f"{mock_portal}/portal")
+    storage.claim_auto_write_budget("default", "rate", 1, 1)
+    result = PlaywrightStoreExecutor(cfg, storage=storage).execute_domain_update(
+        store=store, domain=ChangeDomain.PREP_TIME,
+        proposed_payload={"prep_time_minutes": 30},
+    )
+    assert result["outcome"] == SyncOutcome.BLOCKED_GUARDRAIL.value
+    assert _MockPortalHandler.state["prep_time_minutes"] == "20"
 
 
 def test_playwright_proposal_isolated_across_tenants_and_overview_exposes_sessions(
