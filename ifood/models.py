@@ -100,6 +100,10 @@ class SheetCatalogItem(BaseModel):
     price_cents: int | None = Field(default=None, ge=0)
     original_price_cents: int | None = Field(default=None, ge=0)
     available: bool | None = None
+    category_id: str | None = None
+    product_id: str | None = None
+    external_code: str | None = None
+    operation: str | None = None
     sheet_row: int | None = None
 
     _check_tenant = field_validator("tenant_key")(_validate_non_blank_tenant)
@@ -144,9 +148,9 @@ class StoreDesiredState(BaseModel):
                 key=lambda s: (s["dayOfWeek"], s["start"], s["duration"]),
             )
         if domain == ChangeDomain.CATALOG:
-            return sorted(
-                (
-                    {
+            rows = []
+            for item in self.catalog_items:
+                row = {
                         "item_id": item.item_id,
                         "item_name": item.item_name,
                         "description": item.description,
@@ -154,10 +158,16 @@ class StoreDesiredState(BaseModel):
                         "original_price_cents": item.original_price_cents,
                         "available": item.available,
                     }
-                    for item in self.catalog_items
-                ),
-                key=lambda i: i["item_id"],
-            )
+                if item.operation:
+                    row["operation"] = item.operation
+                if item.category_id:
+                    row["category_id"] = item.category_id
+                if item.product_id:
+                    row["product_id"] = item.product_id
+                if item.external_code:
+                    row["external_code"] = item.external_code
+                rows.append(row)
+            return sorted(rows, key=lambda i: i["item_id"])
         if domain == ChangeDomain.STORE_STATUS:
             if not self.store.status_action:
                 return None

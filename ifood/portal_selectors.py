@@ -40,6 +40,17 @@ class PortalChannelSelectors:
     catalog_item_description: str = ""
     catalog_original_price_input: str = ""
     catalog_item_save_button: str = ""
+    catalog_create_button: str = ""
+    catalog_create_item_id_input: str = ""
+    catalog_create_category_input: str = ""
+    catalog_create_name_input: str = ""
+    catalog_create_description_input: str = ""
+    catalog_create_price_input: str = ""
+    catalog_create_available_input: str = ""
+    catalog_create_save_button: str = ""
+    catalog_item_external_id_attr: str = ""
+    catalog_item_delete_button: str = ""
+    catalog_delete_confirm_button: str = ""
 
 
 # Seletores do portal mock local usado na suíte de testes automatizados (data-hermes-*).
@@ -65,6 +76,16 @@ MOCK_HERMES_SELECTORS: Final[PortalChannelSelectors] = PortalChannelSelectors(
     catalog_item_description='[data-hermes-field="description"]',
     catalog_original_price_input='[data-hermes-field="original_price_brl"]',
     catalog_item_save_button='[data-hermes-action="save-item"]',
+    catalog_item_delete_button='[data-hermes-action="delete-item"]',
+    catalog_create_button='[data-hermes-action="create-item"]',
+    catalog_create_item_id_input='[data-hermes-field="create_item_id"]',
+    catalog_create_category_input='[data-hermes-field="create_category_id"]',
+    catalog_create_name_input='[data-hermes-field="create_item_name"]',
+    catalog_create_description_input='[data-hermes-field="create_description"]',
+    catalog_create_price_input='[data-hermes-field="create_price_brl"]',
+    catalog_create_available_input='[data-hermes-field="create_available"]',
+    catalog_create_save_button='[data-hermes-action="save-new-item"]',
+    catalog_item_external_id_attr='data-external-id',
 )
 
 

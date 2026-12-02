@@ -1,4 +1,4 @@
-"""Configuração do plugin iFood/99Food com Google Sheets como fonte da verdade."""
+"""Configuração do plugin de operação de cardápio e loja."""
 
 from __future__ import annotations
 
@@ -23,6 +23,8 @@ _WRITE_CAPABILITIES = frozenset(
         "catalog_price",
         "catalog_availability",
         "catalog_description",
+        "catalog_create",
+        "catalog_delete",
         "prep_time",
     }
 )
@@ -214,6 +216,7 @@ class Config:
     max_auto_writes_per_minute: int = 10
     anota_ai_api_token: str = ""
     anota_ai_api_base: str = "https://api-parceiros.anota.ai"
+    anota_ai_oauth_token: str = ""
 
     def __post_init__(self) -> None:
         if not self.tenants:
@@ -364,6 +367,7 @@ class Config:
             anota_ai_api_base=os.getenv(
                 "IFOOD_LOJA_ANOTA_AI_API_BASE", "https://api-parceiros.anota.ai"
             ).strip().rstrip("/"),
+            anota_ai_oauth_token=os.getenv("IFOOD_LOJA_ANOTA_AI_OAUTH_TOKEN", "").strip(),
         )
         if len(config.tenants) != 1:
             raise ValueError(

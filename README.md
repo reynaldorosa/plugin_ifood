@@ -1,11 +1,12 @@
 # Plugin Hermes — gestão de loja iFood / 99Food
 
-> **Estado verificado:** o plugin e os fluxos sintéticos locais foram validados. Nenhuma loja real foi conectada. A integração com Bitwarden e a automação em portais reais não estão implementadas/validadas.
+> **Estado verificado:** os fluxos implementados foram validados em testes sintéticos locais. Nenhuma loja real foi conectada. Seletores, sessão, screenshots e escrita nos portais reais ainda precisam de homologação com operador.
 
 ## Em uma frase
 
-- **Com API oficial autorizada:** o plugin lê a loja pelo iFood e faz read-back das capacidades implementadas. `REVIEW` é o padrão; `AUTO_APPLY` é opcional e exige configuração da loja e da capacidade exata.
-- **Sem API:** o caminho planejado é usar Playwright em uma sessão local do Portal do Parceiro, mas **o fallback atual ainda não está pronto para alterar uma loja real**. Até ser completado e testado, use o portal manualmente; não confirme propostas Playwright com estado atual `null`.
+- A planilha fornece parâmetros e IDs de referência. Comandos diretos do Hermes criam propostas e só fazem write-back depois de a alteração no canal ser confirmada por read-back.
+- `REVIEW` é obrigatório para criar e excluir produtos. `AUTO_APPLY` continua sujeito às capacidades explícitas e não remove a revisão obrigatória de exclusões.
+- A implementação local cobre criação iFood pela API oficial; criação, edição e exclusão via Playwright têm fluxo sintético e continuam bloqueadas em portais reais até homologar seletores/sessões.
 
 ## Como funcionaria com a API oficial
 
@@ -68,6 +69,7 @@ O fluxo de leitura, proposta, execução e releitura foi implementado e testado 
 - O canal `99FOOD` não tem cliente de API implementado neste plugin; depende do caminho Playwright ainda não validado em portal real.
 - Playwright continua bloqueado sem domínio validado, identidade e estado atual verificado.
 - A configuração aceita CDP local ou `user_data_dir`, mas isso não comprova que uma sessão real funciona. É necessário mapear os seletores reais e validar o read-back antes de habilitar escrita.
+- Evidências de escrita e do doctor são salvas localmente com mascaramento de campos de formulário e elementos DOM marcados/comuns de e-mail, telefone e endereço. Como portais podem renderizar dados pessoais em texto sem marcação, revise a evidência local antes de compartilhá-la.
 
 ### Doctor e gate de homologação
 
@@ -100,13 +102,15 @@ Em modo `API_FIRST`, falhas de autorização 401/403 na API podem usar Playwrigh
 - `REVIEW` continua sendo o padrão. `IFOOD_LOJA_DEFAULT_SYNC_MODE=AUTO_APPLY` permite aplicação direta somente quando a loja/canal/capacidade também constam no mapa de tenants; a planilha pode reduzir uma loja para `REVIEW`.
 - `IFOOD_LOJA_VERIFIED_WRITE_CAPABILITIES` limita as capacidades globais. Cada loja precisa declarar `channel`, `merchant_id` e `write_capabilities` em `IFOOD_LOJA_TENANTS_JSON`/`FILE` para aplicação automática e para escrita 99Food. O valor da planilha não pode ampliar essa permissão.
 - O Catalog v2 implementa PATCH de preço e disponibilidade com releitura; requer capacidades habilitadas e validação da conta e do contrato.
+- `ifood_create_catalog_item` gera proposta `REVIEW` e cria item simples por `PUT` oficial no iFood; a categoria deve existir. `ifood_delete_catalog_item` também exige `REVIEW` e usa exclusão física somente via portal Playwright homologado (a API oficial consultada não documenta exclusão física de item).
+- O mapeamento de IDs externos tem colunas `ifood_item_id`, `99_item_id` e `anotaai_item_id`, gravadas após read-back confirmado. Para Anota AI, a API pública documenta o vínculo de ID externo, mas não CRUD de itens; criação/edição/pausa/exclusão seguem bloqueadas sem portal homologado. Configure `IFOOD_LOJA_ANOTA_AI_OAUTH_TOKEN` para fazer esse vínculo.
 - Playwright só é selecionado para domínios em `IFOOD_LOJA_VALIDATED_PORTAL_DOMAINS`. iFood, 99Food e Anota AI usam seletor próprio por canal via `IFOOD_LOJA_PORTAL_SELECTORS_FILE`; sem mapa real com `validated_real_portal=true`, a leitura/escrita é bloqueada. Seletores `data-hermes-*` só são usados nos testes HTTP locais.
 - `OPEN` e substituição da grade completa exigem confirmação reforçada. Toda proposta exige leitura ao vivo; falha de leitura bloqueia.
 - O poller segue opt-in (`IFOOD_LOJA_SHEETS_POLL_SECONDS=0`) e o painel mostra seu estado no runtime do plugin, quando observado.
 - Em configuração multi-padaria, o poller percorre cada `sheet_id` configurado. As rotas HTTP exigem `tenant_key` quando há mais de uma padaria; o webhook o deriva do `spreadsheet_id` assinado.
-- Um item ausente da planilha entra em carência de 30 minutos. Se voltar antes do prazo, a carência é cancelada. Após o prazo, o motor propõe sua indisponibilidade (`available=false`), sujeita à aprovação explícita e às capacidades de escrita validadas. Ele não apaga o item do portal.
+- Ausência de linha na planilha não aciona pausa nem exclusão. Inserção e exclusão são comandos explícitos do Hermes; a planilha recebe write-back depois da confirmação do canal.
 - Mudar `available` na linha existente não exige aprovação reforçada. AUTO_APPLY mantém limite de preço, releitura antes/depois, lock de execução e `IFOOD_LOJA_MAX_AUTO_WRITES_PER_MINUTE` (padrão 10 unidades por loja em 60 segundos). Lotes Playwright usam um contexto sob demanda e conferem cada item após a escrita; falhas parciais deixam o lote `UNCERTAIN` para reconciliação.
-- Avisos de proposta, sessão expirada/login, execução incerta e início da carência são registrados por padaria. Para enviar ao Telegram, configure `telegram_chat_id` no tenant (ou `IFOOD_LOJA_TELEGRAM_CHAT_ID` global) e `IFOOD_LOJA_TELEGRAM_BOT_TOKEN` no ambiente. Entregas falhas são tentadas novamente quando o mesmo evento reaparece.
+- Avisos de proposta, sessão expirada/login e execução incerta são registrados por padaria. Para enviar ao Telegram, configure `telegram_chat_id` no tenant (ou `IFOOD_LOJA_TELEGRAM_CHAT_ID` global) e `IFOOD_LOJA_TELEGRAM_BOT_TOKEN` no ambiente. Entregas falhas são tentadas novamente quando o mesmo evento reaparece.
 
 Documentação oficial consultada para o contrato geral: [Merchant best practices](https://developer.ifood.com.br/en-US/docs/food/guides/modules/merchant/best-practices-troubleshooting), [Catalog endpoints](https://developer.ifood.com.br/en-US/docs/food/guides/modules/catalog/endpoints), [Catalog workflow e batches](https://developer.ifood.com.br/en-US/docs/food/guides/modules/catalog/workflow). Isso confirma rotas e semântica documentadas, mas não módulos contratados, escopos ou autorização de uma conta piloto.
 
@@ -117,7 +121,7 @@ Documentação oficial consultada para o contrato geral: [Merchant best practice
 | Reabertura | Requer leitura de status e interrupções; a leitura atual não comprova o estado completo | `DELETE .../interruptions/{id}` | Bloqueada até confirmar estado `reopenable` e read-back do status para a conta piloto. |
 | Catálogo | `GET /catalog/v2.0/merchants/{merchantId}/catalogs` e categorias | `PATCH .../items/price` e `PATCH .../items/status` | Implementado com read-back; depende de capacidade e permissões validadas para a conta. |
 | 99Food | Playwright com mapa de seletores por canal | Playwright com read-back | Caminho testado apenas no portal local simulado; sem seletores reais homologados retorna `UNSUPPORTED`. |
-| Anota AI | Exportação somente-leitura `simple-item/export`; Playwright | Playwright com read-back | API de exportação não escreve; portal exige seletores e domínio validados. |
+| Anota AI | Exportação `simple-item/export`; vínculo oficial de ID externo | CRUD via Playwright com read-back | API pública só documenta exportação e vínculo de ID; mudanças no cardápio exigem seletores e domínio validados. |
 | Tempo de preparo | Sem GET/PUT API implementado | Nenhuma API | Playwright sem leitura atual validada; fica bloqueado. |
 
 `IFOOD_LOJA_VERIFIED_WRITE_CAPABILITIES` não comprova sozinho permissões. O dono deve liberar uma capacidade somente depois de confirmar o contrato oficial, o módulo e os escopos da conta própria de homologação. Catalog v2 e fallback API→Playwright em 401/403 foram testados localmente; conta, API e portais reais ainda não foram validados.
@@ -132,7 +136,7 @@ A configuração é lida de variáveis de ambiente por `ifood/config.py`. O plug
 |---|---|
 | Habilitação e operador | `IFOOD_LOJA_ENABLED`, `IFOOD_LOJA_OPERATORS`, `IFOOD_LOJA_AGENT_OPERATOR_ID` |
 | API iFood | `IFOOD_LOJA_MERCHANT_ID`, `IFOOD_LOJA_CLIENT_ID`, `IFOOD_LOJA_CLIENT_SECRET` ou `IFOOD_LOJA_ACCESS_TOKEN` |
-| Anota AI exportação somente-leitura | `IFOOD_LOJA_ANOTA_AI_TOKEN`, `IFOOD_LOJA_ANOTA_AI_API_BASE` |
+| Anota AI exportação e vínculo de ID | `IFOOD_LOJA_ANOTA_AI_TOKEN`, `IFOOD_LOJA_ANOTA_AI_API_BASE`, `IFOOD_LOJA_ANOTA_AI_OAUTH_TOKEN` |
 | Google Sheets | `IFOOD_LOJA_SHEETS_ID`, `IFOOD_LOJA_SHEETS_WEBHOOK_SECRET`, `IFOOD_LOJA_GOOGLE_SERVICE_ACCOUNT_FILE` (ou JSON/token) |
 | Poller | `IFOOD_LOJA_SHEETS_POLL_SECONDS` — `0` mantém desativado |
 | Playwright | `IFOOD_LOJA_PLAYWRIGHT_CDP_URL`, `IFOOD_LOJA_PLAYWRIGHT_USER_DATA_DIR`, `IFOOD_LOJA_PLAYWRIGHT_HEADLESS` |
@@ -165,7 +169,7 @@ Validado nesta execução:
 - `python -m ruff check .` passou.
 - `npm run build` passou, incluindo a verificação TypeScript, e gerou `dashboard/dist/index.js`.
 
-Os testes incluem o portal local simulado, isolamento por padaria, webhook assinado, poller multi-padaria, carência de catálogo e falha/reenvio do Telegram simulado. O teste HTTP local confirma que uma chamada anônima recebe `401`; os testes de identidade usam principals sintéticos. A validação com o middleware real depende do Hermes instalado e não foi comprovada nesta execução. API real, permissões de merchant, portal/seletores reais, Bitwarden em runtime, entrega ao Telegram real e qualquer escrita real permanecem não validados.
+Os testes incluem o portal local simulado com criação e exclusão explícitas, isolamento por padaria, webhook assinado, poller multi-padaria e falha/reenvio do Telegram simulado. O teste HTTP local confirma que uma chamada anônima recebe `401`; os testes de identidade usam principals sintéticos. A validação com o middleware real depende do Hermes instalado e não foi comprovada nesta execução. API real, permissões de merchant, portal/seletores reais, Bitwarden em runtime, entrega ao Telegram real e qualquer escrita real permanecem não validados.
 
 Limites atuais da Fatia 4: o catálogo exige que todos os itens desejados sejam observáveis na leitura inicial. Se um item já estiver ausente nessa etapa, a proposta inteira é bloqueada antes da escrita; falhas por item durante a execução do lote ficam registradas como `UNCERTAIN`. O perfil persistente é separado por padaria, loja e canal; uma conexão CDP compartilhada usa a sessão do navegador do operador e não oferece esse isolamento de perfil.
 

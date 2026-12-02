@@ -53,6 +53,8 @@ def require_approved_write(
         "catalog_price": "CATALOG",
         "catalog_availability": "CATALOG",
         "catalog_description": "CATALOG",
+        "catalog_create": "CATALOG",
+        "catalog_delete": "CATALOG",
         "prep_time": "PREP_TIME",
         "opening_hours": "OPENING_HOURS",
     }
@@ -60,6 +62,17 @@ def require_approved_write(
         raise PermissionError("A capacidade de escrita não corresponde à proposta aprovada.")
     if payload is not None:
         approved = permit["payload"]
+        if capability in {"catalog_create", "catalog_delete"} and isinstance(payload, dict) and isinstance(approved, list):
+            target_id = str(payload.get("item_id") or "")
+            approved_item = next(
+                (row for row in approved if isinstance(row, dict) and str(row.get("item_id") or "") == target_id),
+                None,
+            )
+            if approved_item is None or any(
+                approved_item.get(key) != value for key, value in payload.items()
+            ):
+                raise PermissionError("Operação de catálogo difere da proposta aprovada.")
+            return
         if capability in {"catalog_price", "catalog_availability", "catalog_description"} and isinstance(payload, dict) and isinstance(approved, list):
             target_id = str(payload.get("item_id") or "")
             approved_item = next(

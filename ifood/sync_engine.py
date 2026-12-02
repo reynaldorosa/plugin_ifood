@@ -1,4 +1,4 @@
-"""Motor de sincronização unificado: Google Sheets (Source of Truth) → iFood API / Playwright."""
+"""Motor de sincronização de comandos com API oficial e fallback Playwright."""
 
 from __future__ import annotations
 
@@ -184,7 +184,17 @@ class SyncEngine:
         if domain == ChangeDomain.OPENING_HOURS:
             needed = {"opening_hours"}
         elif domain == ChangeDomain.CATALOG and isinstance(payload, list):
-            pass  # O executor escolhido valida as capacidades para cada campo alterado.
+            operation = next((str(row.get("operation") or "") for row in payload if isinstance(row, dict)), "")
+            if operation == "CREATE":
+                needed = {"catalog_create"}
+            elif operation == "DELETE":
+                if (
+                    store.execution_mode != ExecutionMode.API_ONLY
+                    and store.portal_url
+                    and domain.value in self.config.validated_portal_domains
+                ):
+                    return BackendUsed.PLAYWRIGHT, None
+                return BackendUsed.NONE, "Exclusão física exige portal Playwright homologado; a API oficial não documenta esse endpoint."
         elif domain == ChangeDomain.STORE_STATUS and isinstance(payload, dict):
             if payload.get("status_action") == "OPEN":
                 blocked_reason = "A reabertura exige contrato de status e de interrupções confirmado para a conta piloto."
@@ -203,7 +213,9 @@ class SyncEngine:
             blocked_reason = blocked_reason or (
                 "Capacidade de escrita não habilitada após validação do contrato e do merchant."
             )
-        if api_observable and domain == ChangeDomain.CATALOG and not (
+        if api_observable and domain == ChangeDomain.CATALOG and isinstance(payload, list) and not any(
+            isinstance(row, dict) and row.get("operation") == "CREATE" for row in payload
+        ) and not (
             {"catalog_price", "catalog_availability"} & capability_set
         ):
             blocked_reason = blocked_reason or (
@@ -372,14 +384,18 @@ class SyncEngine:
                             else None,
                         }
                     )
-                if len(observed) != len(desired_payload):
+                allow_absent_create = (
+                    isinstance(desired_payload, list)
+                    and all(item.get("operation") == "CREATE" for item in desired_payload)
+                )
+                if len(observed) != len(desired_payload) and not allow_absent_create:
                     return fallback, False
                 if any(
                     row.get("price_cents") is None and row.get("available") is None
                     for row in observed
                 ):
                     return fallback, False
-                return observed, bool(observed)
+                return observed, bool(observed) or allow_absent_create
 
             if domain == ChangeDomain.STORE_STATUS:
                 if desired_payload.get("status_action") == "OPEN":
@@ -507,6 +523,11 @@ class SyncEngine:
     @staticmethod
     def _required_capabilities(domain: ChangeDomain, current: Any, proposed: Any) -> set[str]:
         if domain == ChangeDomain.CATALOG and isinstance(proposed, list):
+            operations = {str(item.get("operation") or "") for item in proposed if isinstance(item, dict)}
+            if "CREATE" in operations:
+                return {"catalog_create"}
+            if "DELETE" in operations:
+                return {"catalog_delete"}
             previous = {str(row["item_id"]): row for row in current or []
                         if isinstance(row, dict) and row.get("item_id")}
             required = set()
@@ -656,6 +677,49 @@ class SyncEngine:
                     for item in current
                     if isinstance(item, dict) and item.get("item_id")
                 }
+                operation = next(
+                    (str(item.get("operation") or "") for item in proposed_payload), ""
+                )
+                if operation == "CREATE":
+                    item = proposed_payload[0]
+                    client.create_catalog_item(
+                        item_id=str(item["item_id"]),
+                        product_id=str(item["product_id"]),
+                        category_id=str(item["category_id"]),
+                        item_name=str(item["item_name"]),
+                        description=str(item.get("description") or ""),
+                        price_cents=int(item["price_cents"]),
+                        available=bool(item.get("available", True)),
+                        external_code=str(item.get("external_code") or item["item_id"]),
+                        merchant_id=merchant_id,
+                    )
+                    any_write_succeeded = True
+                    observed, read_ok = self._observe_current(
+                        store=store, domain=domain, backend=backend,
+                        desired_payload=proposed_payload, last_snapshot=None,
+                    )
+                    matched = read_ok and self._matches_live_state(
+                        domain, observed, proposed_payload
+                    )
+                    return {
+                        "outcome": (
+                            SyncOutcome.CONFIRMED.value
+                            if matched else SyncOutcome.UNCERTAIN.value
+                        ),
+                        "message": (
+                            "Item criado e confirmado por read-back."
+                            if matched
+                            else "Criação enviada, mas read-back não confirmou; reconciliação obrigatória."
+                        ),
+                        "observed": observed if read_ok else None,
+                        "created_item_id": str(item["item_id"]) if matched else None,
+                    }
+                if operation == "DELETE":
+                    return {
+                        "outcome": SyncOutcome.UNSUPPORTED.value,
+                        "message": "A API oficial não documenta exclusão física de item; use portal Playwright homologado.",
+                        "observed": current,
+                    }
                 for item in proposed_payload:
                     live_item = current_by_id.get(str(item.get("item_id")), {})
                     for field in ("item_name", "description"):
@@ -901,6 +965,9 @@ class SyncEngine:
                 for r in current_state
                 if isinstance(r, dict) and "item_id" in r
             }
+            operations = {str(item.get("operation") or "") for item in proposed_payload}
+            if operations == {"DELETE"}:
+                return all(str(item.get("item_id")) not in curr_by_id for item in proposed_payload)
             for item in proposed_payload:
                 live = curr_by_id.get(str(item["item_id"]))
                 if live is None:
@@ -1281,6 +1348,15 @@ class SyncEngine:
                     not required_caps or not required_caps.issubset(verified_caps)
                 ):
                     warnings.append("Capacidade da loja/canal não verificada para esta escrita.")
+                explicit_catalog_review = (
+                    domain == ChangeDomain.CATALOG
+                    and isinstance(proposed_payload, list)
+                    and any(
+                        isinstance(item, dict)
+                        and item.get("operation") in {"CREATE", "DELETE"}
+                        for item in proposed_payload
+                    )
+                )
                 diff = self._compute_diff(domain, current_state, proposed_payload)
 
                 # Política REVIEW obrigatória: origens externas não aprovam escritas.
@@ -1328,8 +1404,14 @@ class SyncEngine:
                             "snapshot_hash": snapshot.snapshot_hash,
                             "source_version": snapshot.snapshot_hash,
                             "source_id": snapshot.source_id,
-                            "policy": store.sync_mode.value,
-                            "approval_required": bool(warnings) or store.sync_mode != SyncMode.AUTO_APPLY,
+                            "policy": (
+                                SyncMode.REVIEW.value if explicit_catalog_review
+                                else store.sync_mode.value
+                            ),
+                            "approval_required": (
+                                explicit_catalog_review or bool(warnings)
+                                or store.sync_mode != SyncMode.AUTO_APPLY
+                            ),
                             "api_fallback_reason": api_fallback_reason,
                         },
                         audit_event={
@@ -1360,7 +1442,8 @@ class SyncEngine:
                         "guardrail_warnings": warnings,
                     }
                 )
-                if (not dry_run and not warnings and store.sync_mode == SyncMode.AUTO_APPLY
+                if (not dry_run and not explicit_catalog_review and not warnings
+                        and store.sync_mode == SyncMode.AUTO_APPLY
                         and self.config.default_sync_mode == SyncMode.AUTO_APPLY.value):
                     auto_candidates.append(results[-1])
 

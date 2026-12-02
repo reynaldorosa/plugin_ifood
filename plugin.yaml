@@ -13,6 +13,8 @@ provides_tools:
   - ifood_confirm_proposal
   - ifood_reject_proposal
   - ifood_import_anota_ai_menu
+  - ifood_delete_catalog_item
+  - ifood_create_catalog_item
   - ifood_update_catalog_item
   - ifood_update_store_settings
 permissions:

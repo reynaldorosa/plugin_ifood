@@ -575,6 +575,8 @@ class PlaywrightStoreExecutor:
                 item_id = str(desired_item["item_id"])
                 row_selector = selectors.catalog_item_row_template.format(item_id=item_id)
                 row = page.locator(row_selector)
+                if desired_item.get("operation") == "CREATE" and row.count() == 0:
+                    continue
                 if row.count() != 1:
                     return (
                         None,
@@ -928,6 +930,9 @@ class PlaywrightStoreExecutor:
                             }
                             changed_ids = set()
                             for item in proposed_payload:
+                                if item.get("operation") in {"CREATE", "DELETE"}:
+                                    changed_ids.add(str(item.get("item_id")))
+                                    continue
                                 old = current_by_id.get(str(item.get("item_id")), {})
                                 if any(
                                     item.get(key) is not None and item.get(key) != old.get(key)
@@ -958,7 +963,8 @@ class PlaywrightStoreExecutor:
                         evidence_dir = Path(self.config.data_dir or ".") / "playwright-evidence"
                         evidence_dir.mkdir(parents=True, exist_ok=True)
                         evidence_path = evidence_dir / f"dry-run-{hashlib.sha256(f'{store.tenant_key}:{store.store_key}:{domain.value}'.encode()).hexdigest()[:16]}.png"
-                        page.screenshot(path=str(evidence_path), full_page=True)
+                        from ifood.evidence import save_redacted_screenshot
+                        save_redacted_screenshot(page, evidence_path)
                         if self.storage is not None:
                             self.storage.log_audit(
                             tenant_key=store.tenant_key, actor_id="playwright-dry-run",
@@ -976,6 +982,13 @@ class PlaywrightStoreExecutor:
                         previous = {str(item["item_id"]): item for item in pre_state}
                         required = set()
                         for item in proposed_payload:
+                            operation = str(item.get("operation") or "")
+                            if operation == "CREATE":
+                                required.add("catalog_create")
+                                continue
+                            if operation == "DELETE":
+                                required.add("catalog_delete")
+                                continue
                             old = previous.get(str(item["item_id"]), {})
                             if item.get("price_cents") is not None and item.get("price_cents") != old.get("price_cents"):
                                 required.add("catalog_price")
@@ -1054,6 +1067,36 @@ class PlaywrightStoreExecutor:
             old_by_id = {str(i["item_id"]): i for i in current_observed}
             changed = []
             for item in proposed_payload:
+                operation = str(item.get("operation") or "")
+                if operation == "DELETE":
+                    row = page.locator(selectors.catalog_item_row_template.format(item_id=item["item_id"]))
+                    if row.count() != 1 or not selectors.catalog_item_delete_button:
+                        raise ValueError("Item ou seletor de exclusão não encontrado no dry-run.")
+                    changed.append(f"{item['item_id']}:delete-target")
+                    continue
+                if operation == "CREATE":
+                    fields = (
+                        ("catalog_create_button", None),
+                        ("catalog_create_item_id_input", str(item["item_id"])),
+                        ("catalog_create_category_input", str(item.get("category_id") or "")),
+                        ("catalog_create_name_input", str(item.get("item_name") or "")),
+                        ("catalog_create_description_input", str(item.get("description") or "")),
+                        ("catalog_create_price_input", f"{int(item.get('price_cents') or 0) / 100:.2f}"),
+                        ("catalog_create_available_input", bool(item.get("available", True))),
+                    )
+                    for selector_name, value in fields:
+                        selector = getattr(selectors, selector_name)
+                        if not selector or page.locator(selector).count() != 1:
+                            raise ValueError(f"Seletor de dry-run ausente/ambíguo: {selector_name}")
+                        locator = page.locator(selector)
+                        if selector_name == "catalog_create_button":
+                            locator.click()
+                        elif selector_name == "catalog_create_available_input":
+                            locator.check() if value else locator.uncheck()
+                        else:
+                            locator.fill(str(value))
+                    changed.append(f"{item['item_id']}:create-form")
+                    continue
                 old = old_by_id[str(item["item_id"])]
                 row = page.locator(selectors.catalog_item_row_template.format(item_id=item["item_id"]))
                 if item.get("price_cents") is not None and item["price_cents"] != old.get("price_cents"):
@@ -1080,9 +1123,10 @@ class PlaywrightStoreExecutor:
         return str(folder / f"{name}-{stage}.png")
 
     def _take_evidence(self, page: Any, domain: ChangeDomain, stage: str) -> dict[str, str]:
+        from ifood.evidence import save_redacted_screenshot
+
         path = self._evidence_path(domain, stage)
-        page.screenshot(path=path, full_page=True)
-        return {"path": path}
+        return {"path": save_redacted_screenshot(page, path)}
 
     def _apply_and_readback_on_page(
         self,
@@ -1194,6 +1238,9 @@ class PlaywrightStoreExecutor:
             for item in proposed_payload:
                 item_id = str(item.get("item_id") or "?")
                 curr_item = current_by_id.get(item_id) or {}
+                if item.get("operation") in {"CREATE", "DELETE"}:
+                    changed_items.append(item)
+                    continue
                 name_changed = (
                     bool(item.get("item_name"))
                     and item.get("item_name") != item_id
@@ -1231,6 +1278,7 @@ class PlaywrightStoreExecutor:
                 }
 
             item_results: list[dict[str, Any]] = []
+            created_external_ids: list[str] = []
             observed_by_id: dict[str, dict[str, Any]] = {
                 k: dict(v) for k, v in current_by_id.items()
             }
@@ -1239,10 +1287,92 @@ class PlaywrightStoreExecutor:
                 old = current_by_id.get(item_id, {})
                 evidence: dict[str, Any] = {}
                 try:
+                    operation = str(item.get("operation") or "")
+                    if operation == "CREATE":
+                        if page.locator(selectors.catalog_item_row_template.format(item_id=item_id)).count():
+                            raise ValueError("chave do item já existe no portal")
+                        create_fields = {
+                            "catalog_create_button": "click",
+                            "catalog_create_item_id_input": "fill_id",
+                            "catalog_create_category_input": "fill_category",
+                            "catalog_create_name_input": "fill_name",
+                            "catalog_create_description_input": "fill_description",
+                            "catalog_create_price_input": "fill_price",
+                            "catalog_create_available_input": "set_available",
+                            "catalog_create_save_button": "save",
+                        }
+                        for selector_name in create_fields:
+                            selector = getattr(selectors, selector_name)
+                            if not selector or page.locator(selector).count() != 1:
+                                raise ValueError(f"seletor de criação ausente/ambíguo: {selector_name}")
+                        evidence = self._take_evidence(page, domain, f"before-create-{item_id}")
+                        page.locator(selectors.catalog_create_button).click()
+                        page.locator(selectors.catalog_create_item_id_input).fill(item_id)
+                        category = page.locator(selectors.catalog_create_category_input)
+                        if category.evaluate("el => el.tagName.toLowerCase()") == "select":
+                            category.select_option(str(item.get("category_id") or ""))
+                        else:
+                            category.fill(str(item.get("category_id") or ""))
+                        page.locator(selectors.catalog_create_name_input).fill(str(item["item_name"]))
+                        page.locator(selectors.catalog_create_description_input).fill(str(item.get("description") or ""))
+                        page.locator(selectors.catalog_create_price_input).fill(f"{int(item['price_cents']) / 100:.2f}")
+                        available = page.locator(selectors.catalog_create_available_input)
+                        if item.get("available", True):
+                            available.check()
+                        else:
+                            available.uncheck()
+                        page.locator(selectors.catalog_create_save_button).click()
+                        page.reload(wait_until="domcontentloaded", timeout=self.timeout_ms)
+                        row = page.locator(selectors.catalog_item_row_template.format(item_id=item_id))
+                        if row.count() != 1:
+                            raise ValueError("novo item não apareceu uma única vez após salvar")
+                        observed, ok, reason = self._extract_domain_state_from_page(
+                            page=page, domain=domain, desired_payload=[item], selectors=selectors,
+                        )
+                        actual = observed[0] if ok and isinstance(observed, list) and observed else {}
+                        if (not ok or actual.get("price_cents") != item.get("price_cents")
+                                or actual.get("available") != item.get("available")
+                                or actual.get("description") != item.get("description")):
+                            raise ValueError(reason or "read-back da criação divergiu")
+                        external_id = (
+                            row.get_attribute(selectors.catalog_item_external_id_attr)
+                            if selectors.catalog_item_external_id_attr else item_id
+                        )
+                        if not external_id:
+                            raise ValueError("ID externo retornado pelo portal está vazio")
+                        evidence["after"] = self._take_evidence(page, domain, f"after-create-{item_id}")
+                        created_external_ids.append(str(external_id))
+                        observed_by_id[item_id] = actual
+                        item_results.append({
+                            "item_id": item_id, "created_item_id": str(external_id),
+                            "outcome": "CONFIRMED", "evidence": evidence,
+                        })
+                        continue
                     row = page.locator(selectors.catalog_item_row_template.format(item_id=item_id))
                     if row.count() != 1:
                         raise ValueError("item não encontrado no portal")
                     evidence = self._take_evidence(page, domain, f"before-{item_id}")
+                    if operation == "DELETE":
+                        if not selectors.catalog_item_delete_button:
+                            raise ValueError("botão de exclusão não homologado")
+                        delete_button = row.locator(selectors.catalog_item_delete_button)
+                        if delete_button.count() != 1:
+                            raise ValueError("botão de exclusão ausente ou ambíguo")
+                        delete_button.click()
+                        if selectors.catalog_delete_confirm_button:
+                            confirm_delete = page.locator(selectors.catalog_delete_confirm_button)
+                            if confirm_delete.count() != 1:
+                                raise ValueError("confirmação de exclusão ausente ou ambígua")
+                            confirm_delete.click()
+                        page.reload(wait_until="domcontentloaded", timeout=self.timeout_ms)
+                        if page.locator(selectors.catalog_item_row_template.format(item_id=item_id)).count() != 0:
+                            raise ValueError("item continuou presente após exclusão")
+                        evidence["after"] = self._take_evidence(page, domain, f"after-delete-{item_id}")
+                        observed_by_id.pop(item_id, None)
+                        item_results.append({
+                            "item_id": item_id, "outcome": "CONFIRMED", "evidence": evidence,
+                        })
+                        continue
                     if item.get("price_cents") is not None and item.get("price_cents") != old.get("price_cents"):
                         price_input = row.locator(selectors.catalog_price_input)
                         if price_input.count() != 1:
@@ -1296,7 +1426,8 @@ class PlaywrightStoreExecutor:
                         "observed": full_observed, "item_results": item_results}
             return {"outcome": SyncOutcome.CONFIRMED.value,
                     "message": "Cardápio aplicado e verificado item a item via Playwright.",
-                    "observed": full_observed, "item_results": item_results}
+                    "observed": full_observed, "item_results": item_results,
+                    "created_item_id": created_external_ids[0] if len(created_external_ids) == 1 else None}
 
         if domain == ChangeDomain.OPENING_HOURS:
             hours_input = page.locator(selectors.opening_hours_input)

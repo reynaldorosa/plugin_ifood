@@ -5,17 +5,19 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+import uuid
 from dataclasses import replace
 from typing import Any
 
 from ifood.anota_ai import (
+    AnotaAiMenuClient,
     AnotaAiReadOnlyClient,
     anota_ai_items_to_sheet_rows,
     is_anota_ai_configured,
 )
 from ifood.client import has_ifood_api_credentials
 from ifood.config import Config
-from ifood.models import ChangeDomain
+from ifood.models import ChangeDomain, SheetCatalogItem, SyncMode
 from ifood.sheets_client import GoogleSheetsClient, is_sheets_api_configured
 from ifood.sheets_parser import parse_sheet_snapshot
 from ifood.storage import SyncStorage
@@ -162,8 +164,20 @@ def tool_confirm_proposal(
             and (res.get("execution") or {}).get("outcome") == "CONFIRMED"
         ):
             try:
+                execution = res.get("execution") or {}
+                created_external_id = execution.get("created_item_id")
+                if (proposal["proposed"] and proposal["proposed"][0].get("operation") == "CREATE"
+                        and proposal.get("channel") == "ANOTA_AI"):
+                    external_code = str(proposal["proposed"][0].get("external_code") or "")
+                    if not cfg.anota_ai_oauth_token or not proposal.get("merchant_id"):
+                        raise ValueError("Item Anota criado, mas o OAuth/page-id não está configurado para mapear o ID externo.")
+                    AnotaAiMenuClient(
+                        cfg.anota_ai_oauth_token, proposal["merchant_id"],
+                    ).set_external_id(item_id=str(created_external_id or ""), external_id=external_code)
                 sheet_updated = _write_back_confirmed_catalog(
-                    cfg, tenant_key, proposal["store_key"], proposal["proposed"]
+                    cfg, tenant_key, proposal["store_key"], proposal["proposed"],
+                    channel=proposal.get("channel", ""),
+                    created_external_id=created_external_id,
                 )
             except Exception as exc:
                 # The channel is already confirmed. Report the mirror failure without
@@ -227,6 +241,7 @@ def _normalized_header(value: Any) -> str:
 
 def _write_back_confirmed_catalog(
     cfg: Config, tenant_key: str, store_key: str, proposed_items: list[dict[str, Any]],
+    *, channel: str = "", created_external_id: str | None = None,
 ) -> bool:
     """Mirror confirmed Hermes catalog fields into the reference sheet after read-back."""
     tenant = cfg.get_tenant(tenant_key)
@@ -243,18 +258,66 @@ def _write_back_confirmed_catalog(
     if store_col is None or item_col is None:
         raise ValueError("A aba Cardapio precisa de store_key e item_id para write-back.")
     updates: list[tuple[int, int, Any]] = []
+    external_header = {
+        "IFOOD": "ifood_item_id",
+        "99FOOD": "99_item_id",
+        "ANOTA_AI": "anotaai_item_id",
+    }.get(channel.upper())
+    external_col = None
+    if external_header:
+        if external_header not in headers:
+            external_col = len(headers)
+            headers.append(external_header)
+            updates.append((1, external_col + 1, external_header))
+        else:
+            external_col = headers.index(external_header)
+    status_col = None
+    if any(item.get("operation") in {"CREATE", "DELETE"} for item in proposed_items):
+        if "status_item" not in headers:
+            status_col = len(headers)
+            headers.append("status_item")
+            updates.append((1, status_col + 1, "status_item"))
+        else:
+            status_col = headers.index("status_item")
     for item in proposed_items:
         item_id = str(item.get("item_id") or "")
         matches = [(idx, row) for idx, row in enumerate(rows[1:], start=2)
                    if len(row) > max(store_col, item_col)
                    and str(row[store_col]).strip() == store_key
                    and str(row[item_col]).strip() == item_id]
-        if len(matches) != 1:
+        is_create = item.get("operation") == "CREATE"
+        if len(matches) > 1 or (not is_create and len(matches) != 1):
             raise ValueError(f"Item {item_id} em {store_key} precisa aparecer uma vez para write-back.")
+        if is_create and not matches:
+            row_number = len(rows) + 1
+            row = []
+            desired = {
+                "store_key": store_key,
+                "item_id": item_id,
+                "external_code": item.get("external_code") or "",
+                "item_name": item.get("item_name", ""),
+                "description": item.get("description") or "",
+                "price_brl": f"{int(item.get('price_cents') or 0) / 100:.2f}",
+                "original_price_brl": "",
+                "available": "SIM" if item.get("available") else "NAO",
+                "status_item": "ATIVO",
+            }
+            if external_col is not None:
+                desired[external_header] = created_external_id or item_id
+            updates.extend(
+                (row_number, col + 1, desired[name])
+                for col, name in enumerate(headers) if name in desired
+            )
+            continue
         row_number, row = matches[0]
+        if is_create and external_col is not None:
+            updates.append((row_number, external_col + 1, created_external_id or item_id))
+            continue
+        if external_col is not None and created_external_id:
+            updates.append((row_number, external_col + 1, created_external_id))
         for aliases, key, value in (
             (("price_brl", "preco_brl", "preco", "price", "valor"), "price_cents", f"{int(item['price_cents']) / 100:.2f}" if item.get("price_cents") is not None else None),
-            (("available", "disponivel", "ativo", "status"), "available", "SIM" if item.get("available") is True else "NAO" if item.get("available") is False else None),
+            (("available", "disponivel", "ativo", "status"), "available", "NAO" if item.get("operation") == "DELETE" else "SIM" if item.get("available") is True else "NAO" if item.get("available") is False else None),
             (("description", "descricao"), "description", item.get("description")),
         ):
             if key not in item or value is None:
@@ -265,6 +328,8 @@ def _write_back_confirmed_catalog(
             old = str(row[column]).strip() if len(row) > column else ""
             if old != str(value):
                 updates.append((row_number, column + 1, value))
+        if item.get("operation") == "DELETE" and status_col is not None:
+            updates.append((row_number, status_col + 1, "DELETADO"))
     if updates:
         sheets.update_cells(sheet_name="Cardapio", updates=updates)
     return bool(updates)
@@ -278,7 +343,7 @@ def tool_update_catalog_item(
     description: str | None = None,
     tenant_key: str = "default",
 ) -> str:
-    """Atualiza um campo do cardápio na planilha e propaga pelo executor aprovado."""
+    """Usa a planilha como referência, envia o comando e grava write-back após read-back confirmado."""
     cfg, auth_or_err = _authorize_agent()
     if cfg is None:
         return json.dumps(auth_or_err, ensure_ascii=False)
@@ -400,6 +465,168 @@ def tool_update_catalog_description(
     return tool_update_catalog_item(
         store_key=store_key, item_id=item_id, description=description, tenant_key=tenant_key,
     )
+
+
+def tool_create_catalog_item(
+    store_key: str,
+    item_key: str,
+    category_id: str,
+    item_name: str,
+    price_cents: int,
+    description: str = "",
+    available: bool = False,
+    tenant_key: str = "default",
+) -> str:
+    """Cria item simples em canal homologado; sempre gera proposta REVIEW antes da escrita."""
+    cfg, auth_or_err = _authorize_agent()
+    if cfg is None:
+        return json.dumps(auth_or_err, ensure_ascii=False)
+    store_key, item_key = store_key.strip(), item_key.strip()
+    category_id, item_name = category_id.strip(), item_name.strip()
+    if (not store_key or not item_key or not category_id or not item_name
+            or type(price_cents) is not int or price_cents <= 0
+            or type(available) is not bool or len(description) > 2000):
+        return json.dumps({
+            "ok": False,
+            "error": "Informe loja, chave idempotente, categoria, nome, preço positivo e disponibilidade válida.",
+        }, ensure_ascii=False)
+    try:
+        tenant = cfg.get_tenant(tenant_key)
+        tenant_cfg = replace(cfg, sheets_spreadsheet_id=tenant.sheet_id)
+        if not is_sheets_api_configured(tenant_cfg):
+            raise ValueError("Planilha Google Sheets não configurada para esta instalação.")
+        tables = GoogleSheetsClient(tenant_cfg).fetch_snapshot_tables()
+        snapshot = parse_sheet_snapshot(
+            stores_rows=tables["Lojas"], hours_rows=tables["Horarios"],
+            catalog_rows=tables["Cardapio"],
+            default_sync_mode=cfg.default_sync_mode,
+            default_execution_mode=cfg.default_execution_mode,
+            default_merchant_id=cfg.merchant_id,
+            source_id=tenant.sheet_id, tenant_key=tenant_key,
+        )
+        if store_key not in snapshot.stores:
+            raise ValueError(f"Loja {store_key} não encontrada na aba Lojas.")
+        state = snapshot.stores[store_key]
+        if "catalog_create" not in cfg.write_capabilities:
+            raise PermissionError("Capacidade catalog_create não foi explicitamente habilitada.")
+        storage = SyncStorage(cfg.db_path)
+        for existing_proposal in storage.list_proposals(tenant_key, limit=500):
+            if any(
+                item.get("operation") == "CREATE" and item.get("external_code") == item_key
+                for item in existing_proposal.get("proposed", [])
+                if isinstance(item, dict)
+            ) and existing_proposal.get("status") not in {"REJECTED", "STALE"}:
+                return json.dumps({
+                    "ok": True, "store_key": store_key, "item_key": item_key,
+                    "item_id": next(
+                        item["item_id"] for item in existing_proposal["proposed"]
+                        if item.get("operation") == "CREATE" and item.get("external_code") == item_key
+                    ),
+                    "result": {
+                        "domain": ChangeDomain.CATALOG.value,
+                        "outcome": existing_proposal.get("status"),
+                        "proposal_id": existing_proposal.get("proposal_id"),
+                        "message": "Chave idempotente já possui uma proposta ou execução registrada.",
+                    },
+                }, ensure_ascii=False)
+        item_id = str(uuid.uuid4())
+        product_id = str(uuid.uuid4())
+        if any(item.item_id == item_id for item in state.catalog_items):
+            raise ValueError("Esta chave idempotente já existe no cardápio ou na planilha.")
+        headers = [_normalized_header(value) for value in (tables["Cardapio"][0] if tables["Cardapio"] else [])]
+        ext_col = next((headers.index(key) for key in ("external_code", "item_key", "sku") if key in headers), None)
+        if ext_col is not None and any(
+            len(row) > ext_col and str(row[ext_col]).strip() == item_key
+            for row in tables["Cardapio"][1:]
+        ):
+            raise ValueError("A chave idempotente já está mapeada a um produto na planilha.")
+        item = SheetCatalogItem(
+            tenant_key=tenant_key, store_key=store_key, item_id=item_id,
+            item_name=item_name, description=description.strip(),
+            price_cents=price_cents, available=available,
+            category_id=category_id,
+            product_id=product_id, external_code=item_key,
+            operation="CREATE",
+        )
+        state.store.sync_mode = SyncMode.REVIEW
+        state.shifts = []
+        state.store.prep_time_minutes = None
+        state.store.status_action = None
+        state.catalog_items = [item]
+        snapshot.stores = {store_key: state}
+        result = SyncEngine(cfg, storage=SyncStorage(cfg.db_path)).process_snapshot(
+            snapshot=snapshot, trigger_source="HERMES_DIRECT_COMMAND",
+            actor_id=str(auth_or_err), tenant_key=tenant_key, write_back=False,
+            domains={ChangeDomain.CATALOG},
+        )
+        catalog_result = next((row for row in result["results"]
+                               if row.get("domain") == ChangeDomain.CATALOG.value), None)
+        if catalog_result is None:
+            raise ValueError("O sincronizador não gerou proposta de criação.")
+        return json.dumps({
+            "ok": True, "store_key": store_key, "item_key": item_key,
+            "item_id": item_id, "result": catalog_result,
+        }, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": _safe_error(exc)}, ensure_ascii=False)
+
+
+def tool_delete_catalog_item(
+    store_key: str, item_id: str, tenant_key: str = "default",
+) -> str:
+    """Exclui um item somente por proposta REVIEW e executor explicitamente homologado."""
+    cfg, auth_or_err = _authorize_agent()
+    if cfg is None:
+        return json.dumps(auth_or_err, ensure_ascii=False)
+    store_key, item_id = store_key.strip(), item_id.strip()
+    if not store_key or not item_id:
+        return json.dumps({"ok": False, "error": "store_key e item_id são obrigatórios."}, ensure_ascii=False)
+    if "catalog_delete" not in cfg.write_capabilities:
+        return json.dumps({
+            "ok": False, "error": "Capacidade catalog_delete não foi explicitamente habilitada.",
+        }, ensure_ascii=False)
+    try:
+        tenant = cfg.get_tenant(tenant_key)
+        tenant_cfg = replace(cfg, sheets_spreadsheet_id=tenant.sheet_id)
+        if not is_sheets_api_configured(tenant_cfg):
+            raise ValueError("Planilha Google Sheets não configurada para esta instalação.")
+        tables = GoogleSheetsClient(tenant_cfg).fetch_snapshot_tables()
+        snapshot = parse_sheet_snapshot(
+            stores_rows=tables["Lojas"], hours_rows=tables["Horarios"],
+            catalog_rows=tables["Cardapio"],
+            default_sync_mode=cfg.default_sync_mode,
+            default_execution_mode=cfg.default_execution_mode,
+            default_merchant_id=cfg.merchant_id,
+            source_id=tenant.sheet_id, tenant_key=tenant_key,
+        )
+        if store_key not in snapshot.stores:
+            raise ValueError(f"Loja {store_key} não encontrada na aba Lojas.")
+        state = snapshot.stores[store_key]
+        matches = [item for item in state.catalog_items if item.item_id == item_id]
+        if len(matches) != 1:
+            raise ValueError(f"Item {item_id} precisa aparecer uma vez na planilha; encontrado: {len(matches)}.")
+        item = matches[0].model_copy(update={"operation": "DELETE"})
+        state.catalog_items = [item]
+        state.shifts = []
+        state.store.prep_time_minutes = None
+        state.store.status_action = None
+        state.store.sync_mode = SyncMode.REVIEW
+        snapshot.stores = {store_key: state}
+        result = SyncEngine(cfg, storage=SyncStorage(cfg.db_path)).process_snapshot(
+            snapshot=snapshot, trigger_source="HERMES_DIRECT_COMMAND",
+            actor_id=str(auth_or_err), tenant_key=tenant_key, write_back=False,
+            domains={ChangeDomain.CATALOG},
+        )
+        catalog_result = next((row for row in result["results"]
+                               if row.get("domain") == ChangeDomain.CATALOG.value), None)
+        if catalog_result is None:
+            raise ValueError("O sincronizador não gerou proposta de exclusão.")
+        return json.dumps({
+            "ok": True, "store_key": store_key, "item_id": item_id,
+            "result": catalog_result,
+        }, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": _safe_error(exc)}, ensure_ascii=False)
 
 
 def tool_update_store_settings(
@@ -585,6 +812,45 @@ TOOL_SPECS: list[dict[str, Any]] = [
             },
         },
         "handler": tool_reject_proposal,
+    },
+    {
+        "name": "ifood_delete_catalog_item",
+        "schema": {
+            "name": "ifood_delete_catalog_item",
+            "description": "Propõe a exclusão de um item. Sempre exige REVIEW, catalog_delete e portal Playwright homologado; a ausência de linha nunca exclui produtos.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tenant_key": {"type": "string"},
+                    "store_key": {"type": "string"},
+                    "item_id": {"type": "string"},
+                },
+                "required": ["store_key", "item_id"],
+            },
+        },
+        "handler": tool_delete_catalog_item,
+    },
+    {
+        "name": "ifood_create_catalog_item",
+        "schema": {
+            "name": "ifood_create_catalog_item",
+            "description": "Cria item simples em canal homologado. Sempre abre proposta REVIEW; exige chave idempotente, categoria existente e capacidade catalog_create aprovada.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tenant_key": {"type": "string"},
+                    "store_key": {"type": "string"},
+                    "item_key": {"type": "string"},
+                    "category_id": {"type": "string"},
+                    "item_name": {"type": "string", "maxLength": 200},
+                    "price_cents": {"type": "integer", "minimum": 1},
+            "description": {"type": "string", "maxLength": 2000},
+                    "available": {"type": "boolean"},
+                },
+                "required": ["store_key", "item_key", "category_id", "item_name", "price_cents"],
+            },
+        },
+        "handler": tool_create_catalog_item,
     },
     {
         "name": "ifood_update_catalog_item",

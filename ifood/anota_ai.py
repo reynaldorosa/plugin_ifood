@@ -1,8 +1,10 @@
-"""Importador somente-leitura de cardápio da Anota AI (`simple-item/export`).
+"""Leitura de cardápio e vínculo de IDs externos da Anota AI.
 
 Regras estritas de segurança:
 - Usa exclusivamente token oficial de API (`IFOOD_LOJA_ANOTA_AI_TOKEN`); nunca senha de portal.
-- Somente leitura (`GET`): nunca envia mutações à Anota AI.
+- A exportação do cardápio é somente-leitura (`GET`).
+- A única mutação oficial é o vínculo documentado de ID externo.
+- CRUD de itens depende do portal homologado; endpoints não documentados não são chamados.
 - Anti-SSRF: aceita apenas HTTPS nos hosts oficiais da Anota AI (`api-parceiros.anota.ai`),
   sem credenciais na URL e sem seguir redirecionamentos.
 """
@@ -17,6 +19,7 @@ import httpx
 from ifood.config import Config
 
 _ALLOWED_ANOTA_AI_HOSTS = frozenset({"api-parceiros.anota.ai"})
+_ANOTA_AI_GATEWAY_HOSTS = frozenset({"gateway-partners.anota.ai"})
 _DEFAULT_EXPORT_PATH = "/partnerauth/v1/simple-item/export"
 _CARDAPIO_HEADERS = [
     "store_key",
@@ -49,6 +52,17 @@ def validate_anota_ai_base(api_base: str) -> str:
         raise ValueError(
             "Host da API Anota AI inválido; permitido apenas HTTPS oficial (api-parceiros.anota.ai)."
         )
+    return raw
+
+
+def validate_anota_ai_gateway_base(api_base: str) -> str:
+    raw = (api_base or "").strip().rstrip("/")
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    if (parsed.scheme != "https" or host not in _ANOTA_AI_GATEWAY_HOSTS
+            or parsed.username or parsed.password or parsed.port not in (None, 443)
+            or parsed.query or parsed.fragment):
+        raise ValueError("Host Anota AI inválido; use HTTPS em gateway-partners.anota.ai.")
     return raw
 
 
@@ -232,3 +246,44 @@ class AnotaAiReadOnlyClient:
             response.raise_for_status()
             payload = response.json()
         return normalize_anota_ai_export(payload)
+
+
+class AnotaAiMenuClient:
+    """Official menu API operations documented for partner integrations.
+
+    The public contract currently exposes export and external-ID mapping only;
+    this class deliberately does not invent item create/update/delete endpoints.
+    """
+
+    _BASE = "https://gateway-partners.anota.ai"
+    _EXTERNAL_ID_PATH = "/integ/integ-public-core/v2/menu/item/external-id/{}"
+
+    def __init__(self, access_token: str, page_id: str,
+                 transport: httpx.BaseTransport | None = None,
+                 api_base: str = _BASE) -> None:
+        token, page = (access_token or "").strip(), (page_id or "").strip()
+        if not token or not page:
+            raise ValueError("Access token OAuth e x-page-id da Anota AI são obrigatórios.")
+        self.api_base = validate_anota_ai_gateway_base(api_base)
+        self.token, self.page_id, self.transport = token, page, transport
+
+    def set_external_id(self, *, item_id: str, external_id: str) -> dict[str, Any]:
+        from urllib.parse import quote
+
+        clean_item, clean_external = (item_id or "").strip(), (external_id or "").strip()
+        if not clean_item or not clean_external:
+            raise ValueError("item_id Anota e external_id são obrigatórios.")
+        with httpx.Client(base_url=self.api_base, transport=self.transport,
+                          follow_redirects=False, timeout=20) as client:
+            response = client.put(
+                self._EXTERNAL_ID_PATH.format(quote(clean_item, safe="")),
+                json={"document": {"external_id": clean_external}},
+                headers={"Authorization": f"Bearer {self.token}",
+                         "x-page-id": self.page_id,
+                         "Accept": "application/json"},
+            )
+            response.raise_for_status()
+            payload = response.json()
+        if not isinstance(payload, dict) or payload.get("success") is not True:
+            raise ValueError("Anota AI não confirmou o mapeamento do ID externo.")
+        return payload

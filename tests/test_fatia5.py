@@ -12,6 +12,7 @@ import pytest
 
 from dashboard import plugin_api
 from ifood.anota_ai import (
+    AnotaAiMenuClient,
     AnotaAiReadOnlyClient,
     anota_ai_items_to_sheet_rows,
     is_anota_ai_configured,
@@ -20,7 +21,7 @@ from ifood.anota_ai import (
 )
 from ifood.client import IfoodClient
 from ifood.config import Config
-from ifood.models import ChangeDomain
+from ifood.models import ChangeDomain, SheetCatalogItem, SyncMode
 from ifood.sheets_parser import parse_sheet_snapshot
 from ifood.sync_engine import SyncEngine
 from ifood.write_policy import approved_execution
@@ -118,6 +119,57 @@ def test_catalog_v2_patch_price_and_status_enforce_approval_and_send_official_pa
     ]
 
 
+def test_catalog_create_requires_review_and_reads_back_created_item(tmp_path: Path) -> None:
+    live_items: list[dict[str, Any]] = []
+    created_payloads = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/merchant/v1.0/merchants":
+            return httpx.Response(200, json=[{"id": MERCHANT_1}])
+        if request.url.path == f"/catalog/v2.0/merchants/{MERCHANT_1}/catalogs":
+            return httpx.Response(200, json=[{"id": "catalog-1"}])
+        if request.url.path == f"/catalog/v2.0/merchants/{MERCHANT_1}/catalogs/catalog-1/categories":
+            return httpx.Response(200, json=[{"id": "category-1", "items": [dict(i) for i in live_items]}])
+        if request.method == "PUT" and request.url.path == f"/catalog/v2.0/merchants/{MERCHANT_1}/items":
+            body = json.loads(request.content)
+            created_payloads.append(body)
+            item, product = body["item"], body["products"][0]
+            live_items.append({
+                "id": item["id"], "name": product["name"],
+                "description": product["description"], "price": item["price"],
+                "status": item["status"],
+            })
+            return httpx.Response(200, json={"success": True})
+        return httpx.Response(404)
+
+    cfg = _make_config(tmp_path, write_capabilities=frozenset({"catalog_create"}))
+    engine = SyncEngine(cfg, api_client_factory=lambda c: IfoodClient(c, transport=httpx.MockTransport(handler)))
+    snapshot = parse_sheet_snapshot(stores_rows=[{
+        "store_key": "store-a", "channel": "IFOOD", "merchant_id": MERCHANT_1,
+        "execution_mode": "API_ONLY", "sync_mode": "AUTO_APPLY",
+    }])
+    item = SheetCatalogItem(
+        store_key="store-a", item_id="550e8400-e29b-41d4-a716-446655440010",
+        product_id="550e8400-e29b-41d4-a716-446655440011",
+        category_id="category-1", external_code="bait-1", operation="CREATE",
+        item_name="TESTE SYNC - NÃO PEDIR", description="Produto de teste",
+        price_cents=99900, available=False,
+    )
+    state = snapshot.stores["store-a"]
+    state.store.sync_mode = SyncMode.REVIEW
+    state.catalog_items = [item]
+    planned = engine.process_snapshot(snapshot=snapshot, trigger_source="HERMES_DIRECT_COMMAND",
+                                      actor_id="operator", write_back=False)
+    assert planned["results"][0]["outcome"] == "PENDING_REVIEW"
+    assert created_payloads == []
+
+    proposal_id = planned["results"][0]["proposal_id"]
+    applied = engine.confirm_proposal(proposal_id=proposal_id, actor_id="operator",
+                                       write_back=False)
+    assert applied["execution"]["outcome"] == "CONFIRMED"
+    assert applied["execution"]["created_item_id"] == item.item_id
+    assert len(created_payloads) == 1
+    assert created_payloads[0]["item"]["externalCode"] == "bait-1"
 def test_sync_engine_catalog_v2_end_to_end_only_patches_changed_fields(tmp_path: Path) -> None:
     live_item = {
         "id": "item-1",
@@ -426,6 +478,26 @@ def test_anota_ai_rejects_untrusted_hosts_and_missing_token(tmp_path: Path) -> N
         validate_anota_ai_base("https://evil.example.com")
     with pytest.raises(ValueError, match="IFOOD_LOJA_ANOTA_AI_TOKEN"):
         AnotaAiReadOnlyClient(_make_config(tmp_path))
+
+
+def test_anota_ai_official_external_id_mapping_contract():
+    captured = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"success": True, "message": "mapped"})
+
+    client = AnotaAiMenuClient(
+        "oauth-token", "page-123", transport=httpx.MockTransport(handler),
+    )
+    result = client.set_external_id(item_id="anota/item-1", external_id="hermes-42")
+    assert result["success"] is True
+    request = captured[0]
+    assert request.method == "PUT"
+    assert str(request.url).endswith("/menu/item/external-id/anota%2Fitem-1")
+    assert request.headers["Authorization"] == "Bearer oauth-token"
+    assert request.headers["x-page-id"] == "page-123"
+    assert json.loads(request.content) == {"document": {"external_id": "hermes-42"}}
 
 
 def test_anota_ai_export_readonly_and_sheet_conversion(tmp_path: Path, monkeypatch) -> None:

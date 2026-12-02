@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from ifood.evidence import save_redacted_screenshot
 from ifood.portal_doctor import (
     _selector_config_digest,
     approve_selectors_file,
@@ -95,6 +96,19 @@ def test_doctor_discover_works_without_any_configured_selectors():
         candidates = discover_candidates(page)
         assert any(candidate["testid"] == "prep" for candidate in candidates)
         assert any(candidate["aria_label"] == "Salvar" and candidate["role"] == "button" for candidate in candidates)
+        browser.close()
+
+
+def test_redacted_screenshot_masks_form_values(tmp_path):
+    from playwright.sync_api import sync_playwright
+
+    target = tmp_path / "doctor.png"
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.set_content('<input value="secret-token"><div data-sensitive>private</div><p>menu</p>')
+        assert save_redacted_screenshot(page, target) == str(target)
+        assert target.is_file()
         browser.close()
 
 

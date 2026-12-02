@@ -49,6 +49,8 @@ class _MockPortalHandler(BaseHTTPRequestHandler):
         "duplicate_price_field": False,
         "dom_version": 1,
         "delay_after_save": False,
+        "item_exists": True,
+        "created_item": None,
     }
 
     def log_message(self, format: str, *args) -> None:
@@ -101,12 +103,42 @@ class _MockPortalHandler(BaseHTTPRequestHandler):
                   <button data-hermes-action="save-item"
                           onclick="fetch('/save?item=2&price=' + this.parentElement.querySelector('[data-hermes-field=price_brl]').value + '&avail=' + (this.parentElement.querySelector('[data-hermes-field=available]').checked ? '1' : '0'))">Salvar Item</button>
                 </div>'''
+            item_html = f'''
+                <div data-hermes-item-id="item-1">
+                  <span data-hermes-field="item_name">{self.state['item_name']}</span>
+                  {price_input_html}
+                  <textarea data-hermes-field="description">{self.state.get('description', '')}</textarea>
+                  <input type="checkbox" data-hermes-field="available" {checked} />
+                  <button data-hermes-action="save-item"
+                          onclick="fetch('/save?price=' + (this.parentElement.querySelector('[data-hermes-field=price_brl]') ? this.parentElement.querySelector('[data-hermes-field=price_brl]').value : '') + '&description=' + encodeURIComponent(this.parentElement.querySelector('[data-hermes-field=description]').value) + '&avail=' + (this.parentElement.querySelector('[data-hermes-field=available]').checked ? '1' : '0'))">Salvar Item</button>
+                  <button data-hermes-action="delete-item" onclick="fetch('/delete?item=1')">Excluir</button>
+                </div>''' if self.state.get("item_exists", True) else ""
+            created = self.state.get("created_item")
+            created_html = ""
+            if created:
+                created_checked = "checked" if created["available"] else ""
+                created_html = f'''<div data-hermes-item-id="{created['item_id']}" data-external-id="portal-{created['item_id']}">
+                  <span data-hermes-field="item_name">{created['name']}</span>
+                  <input data-hermes-field="price_brl" value="{created['price']}" />
+                  <textarea data-hermes-field="description">{created['description']}</textarea>
+                  <input type="checkbox" data-hermes-field="available" {created_checked} />
+                  <button data-hermes-action="save-item">Salvar</button>
+                </div>'''
             html = f"""
             <html>
               <head><title>Portal Parceiro Mock</title><meta name="dom-version" content="{self.state.get('dom_version', 1)}" /></head>
               <body>
                 <div data-hermes-merchant-id="{self.state['merchant_id']}"
                      data-hermes-store-name="{self.state['store_name']}"></div>
+                <button data-hermes-action="create-item">Novo item</button>
+                <input data-hermes-field="create_item_id" />
+                <input data-hermes-field="create_category_id" />
+                <input data-hermes-field="create_item_name" />
+                <textarea data-hermes-field="create_description"></textarea>
+                <input data-hermes-field="create_price_brl" />
+                <input type="checkbox" data-hermes-field="create_available" />
+                <button data-hermes-action="save-new-item"
+                  onclick="fetch('/create?item=' + encodeURIComponent(document.querySelector('[data-hermes-field=create_item_id]').value) + '&category=' + encodeURIComponent(document.querySelector('[data-hermes-field=create_category_id]').value) + '&name=' + encodeURIComponent(document.querySelector('[data-hermes-field=create_item_name]').value) + '&description=' + encodeURIComponent(document.querySelector('[data-hermes-field=create_description]').value) + '&price=' + encodeURIComponent(document.querySelector('[data-hermes-field=create_price_brl]').value) + '&available=' + (document.querySelector('[data-hermes-field=create_available]').checked ? '1' : '0'))">Salvar novo item</button>
                 <input data-hermes-field="prep_time_minutes" value="{self.state['prep_time_minutes']}" />
                 <button data-hermes-action="save-prep-time"
                         onclick="fetch('{('/timeout-save' if self.state.get('timeout_on_save') else '/save')}?prep=' + document.querySelector('[data-hermes-field=prep_time_minutes]').value)">Salvar Preparo</button>
@@ -118,14 +150,8 @@ class _MockPortalHandler(BaseHTTPRequestHandler):
                 <button data-hermes-action="save-status"
                         onclick="fetch('/save?status=' + document.querySelector('[data-hermes-field=store_status]').value + '&reason=' + encodeURIComponent(document.querySelector('[data-hermes-field=pause_reason]').value))">Salvar Status</button>
 
-                <div data-hermes-item-id="item-1">
-                  <span data-hermes-field="item_name">{self.state['item_name']}</span>
-                  {price_input_html}
-                  <textarea data-hermes-field="description">{self.state.get('description', '')}</textarea>
-                  <input type="checkbox" data-hermes-field="available" {checked} />
-                  <button data-hermes-action="save-item"
-                          onclick="fetch('/save?price=' + (this.parentElement.querySelector('[data-hermes-field=price_brl]') ? this.parentElement.querySelector('[data-hermes-field=price_brl]').value : '') + '&description=' + encodeURIComponent(this.parentElement.querySelector('[data-hermes-field=description]').value) + '&avail=' + (this.parentElement.querySelector('[data-hermes-field=available]').checked ? '1' : '0'))">Salvar Item</button>
-                </div>
+                {item_html}
+                {created_html}
                 {second_html}
               </body>
             </html>
@@ -134,6 +160,28 @@ class _MockPortalHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(html.encode("utf-8"))
+            return
+
+        if self.path.startswith("/delete"):
+            if not self.state.get("ignore_writes"):
+                self.state["item_exists"] = False
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+            return
+
+        if self.path.startswith("/create"):
+            qs = parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+            self.state["created_item"] = {
+                "item_id": qs["item"][0], "category_id": qs["category"][0],
+                "name": qs["name"][0], "description": qs["description"][0],
+                "price": qs["price"][0], "available": qs["available"][0] == "1",
+            }
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
             return
 
         if self.path.startswith("/save"):
@@ -190,6 +238,8 @@ def mock_portal():
             "delay_after_save": False,
             "timeout_on_save": False,
             "timeout_after_save": False,
+            "item_exists": True,
+            "created_item": None,
         }
     )
     server = ThreadingHTTPServer(("127.0.0.1", 0), _MockPortalHandler)
@@ -655,6 +705,91 @@ def test_playwright_updates_catalog_description_with_readback(tmp_path: Path, mo
     assert _MockPortalHandler.state["description"] == "Pão de queijo sem cebola"
 
 
+def test_playwright_delete_catalog_item_requires_review_and_reads_back_absence(
+    tmp_path: Path, mock_portal: str,
+) -> None:
+    cfg = replace(
+        _make_playwright_config(tmp_path),
+        write_capabilities=frozenset({"catalog_delete"}),
+        default_sync_mode="AUTO_APPLY",
+        tenants={"padaria-a": TenantConfig("padaria-a", stores={
+            "padaria-centro": {
+                "channel": "IFOOD", "merchant_id": MERCHANT_1,
+                "write_capabilities": ["catalog_delete"],
+            },
+        })},
+    )
+    engine = SyncEngine(cfg, storage=SyncStorage(cfg.db_path))
+    snapshot = parse_sheet_snapshot(
+        stores_rows=[{
+            "store_key": "padaria-centro", "merchant_id": MERCHANT_1,
+            "store_name": "Padaria Centro", "execution_mode": "PLAYWRIGHT_ONLY",
+            "portal_url": f"{mock_portal}/portal", "sync_mode": "AUTO_APPLY",
+        }],
+        catalog_rows=[{
+            "store_key": "padaria-centro", "item_id": "item-1",
+            "item_name": "Pão de Queijo", "price_brl": "29,90", "available": True,
+        }],
+        tenant_key="padaria-a",
+    )
+    state = snapshot.stores["padaria-centro"]
+    state.catalog_items = [state.catalog_items[0].model_copy(update={"operation": "DELETE"})]
+    planned = engine.process_snapshot(
+        snapshot=snapshot, trigger_source="HERMES_DIRECT_COMMAND",
+        actor_id="operator", tenant_key="padaria-a", write_back=False,
+    )
+    assert planned["results"][0]["outcome"] == "PENDING_REVIEW"
+    assert _MockPortalHandler.state["item_exists"] is True
+    confirmed = engine.confirm_proposal(
+        proposal_id=planned["results"][0]["proposal_id"], actor_id="operator",
+        tenant_key="padaria-a", write_back=False,
+    )
+    assert confirmed["execution"]["outcome"] == "CONFIRMED"
+    assert confirmed["execution"]["observed"] == []
+    assert _MockPortalHandler.state["item_exists"] is False
+
+
+def test_playwright_create_catalog_item_reads_back_and_returns_external_id(
+    tmp_path: Path, mock_portal: str,
+) -> None:
+    cfg = replace(
+        _make_playwright_config(tmp_path),
+        write_capabilities=frozenset({"catalog_create"}),
+    )
+    engine = SyncEngine(cfg, storage=SyncStorage(cfg.db_path))
+    snapshot = parse_sheet_snapshot(
+        stores_rows=[{
+            "store_key": "padaria-centro", "merchant_id": MERCHANT_1,
+            "store_name": "Padaria Centro", "execution_mode": "PLAYWRIGHT_ONLY",
+            "portal_url": f"{mock_portal}/portal",
+        }],
+        catalog_rows=[{
+            "store_key": "padaria-centro", "item_id": "new-item",
+            "item_name": "TESTE SYNC", "description": "Produto de teste",
+            "price_brl": "999,00", "available": False,
+        }],
+        tenant_key="padaria-a",
+    )
+    state = snapshot.stores["padaria-centro"]
+    state.catalog_items = [state.catalog_items[0].model_copy(update={
+        "operation": "CREATE", "category_id": "cat-1", "product_id": "product-1",
+        "external_code": "teste-sync",
+    })]
+    planned = engine.process_snapshot(
+        snapshot=snapshot, trigger_source="HERMES_DIRECT_COMMAND",
+        actor_id="operator", tenant_key="padaria-a", write_back=False,
+    )
+    assert planned["results"][0]["outcome"] == "PENDING_REVIEW"
+    confirmed = engine.confirm_proposal(
+        proposal_id=planned["results"][0]["proposal_id"], actor_id="operator",
+        tenant_key="padaria-a", write_back=False,
+    )
+    assert confirmed["execution"]["outcome"] == "CONFIRMED"
+    assert confirmed["execution"]["created_item_id"] == "portal-new-item"
+    assert confirmed["execution"]["observed"][0]["price_cents"] == 99900
+    assert _MockPortalHandler.state["created_item"]["available"] is False
+
+
 @pytest.mark.parametrize(("sync_mode", "expected_outcome", "expected_description"), [
     ("REVIEW", "PENDING_REVIEW", "Pão de queijo sem cebola"),
     ("AUTO_APPLY", "CONFIRMED", "Pão de queijo sem cebola"),
@@ -695,6 +830,10 @@ def test_hermes_direct_description_command_updates_sheet_and_portal(
         def update_cell(self, *, sheet_name: str, row: int, column: int, value: Any) -> None:
             self.updates.append((sheet_name, row, column, value))
             self.events.append("sheet_update")
+            if len(self.rows[sheet_name][row - 1]) < column:
+                self.rows[sheet_name][row - 1].extend(
+                    [""] * (column - len(self.rows[sheet_name][row - 1]))
+                )
             self.rows[sheet_name][row - 1][column - 1] = value
 
         def update_cells(self, *, sheet_name: str, updates: list[tuple[int, int, Any]]) -> None:
@@ -725,12 +864,18 @@ def test_hermes_direct_description_command_updates_sheet_and_portal(
         ))
         assert confirmed["ok"] is True, confirmed
         assert confirmed["data"]["execution"]["outcome"] == "CONFIRMED"
-        assert confirmed["data"]["spreadsheet_updated"] is True
-        assert FakeSheets.events == ["sync", "sheet_update"]
+        assert confirmed["data"]["spreadsheet_updated"] is True, confirmed["data"].get("spreadsheet_writeback_warning")
+        assert FakeSheets.events == ["sync", "sheet_update", "sheet_update"]
     else:
         assert result["spreadsheet_updated"] is True
         assert FakeSheets.events == ["sync", "sheet_update"]
-    assert FakeSheets.updates == [("Cardapio", 2, 4, "Pão de queijo sem cebola")]
+    expected_updates = (
+        [("Cardapio", 1, 5, "ifood_item_id"),
+         ("Cardapio", 2, 4, "Pão de queijo sem cebola")]
+        if sync_mode == "REVIEW"
+        else [("Cardapio", 2, 4, "Pão de queijo sem cebola")]
+    )
+    assert FakeSheets.updates == expected_updates
     assert _MockPortalHandler.state["description"] == expected_description
     if sync_mode == "AUTO_APPLY":
         events = SyncStorage(cfg.db_path).list_audit_events("padaria-a", limit=20)

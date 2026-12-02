@@ -30,6 +30,15 @@ def _selector_fields(selectors: PortalChannelSelectors, domain: str) -> tuple[st
                 "catalog_item_name", "catalog_item_description", "catalog_original_price_input",
             ) if getattr(selectors, field)
         )
+        names.extend(
+            field for field in (
+                "catalog_create_button", "catalog_create_item_id_input",
+                "catalog_create_category_input", "catalog_create_name_input",
+                "catalog_create_description_input", "catalog_create_price_input",
+                "catalog_create_available_input", "catalog_create_save_button",
+                "catalog_item_delete_button", "catalog_delete_confirm_button",
+            ) if getattr(selectors, field)
+        )
     return tuple(names)
 
 
@@ -100,6 +109,9 @@ def validate_selector_consistency(selectors: PortalChannelSelectors) -> list[str
              ("store_status_save_button", "store_status_input"),
              ("opening_hours_save_button", "opening_hours_input"),
              ("catalog_item_save_button", "catalog_item_row_template"))
+    pairs += (("catalog_create_save_button", "catalog_create_button"),
+              ("catalog_item_delete_button", "catalog_item_row_template"),
+              ("catalog_delete_confirm_button", "catalog_item_delete_button"))
     for button, field in pairs:
         if getattr(selectors, button) and not getattr(selectors, field):
             errors.append(f"{button} configurado sem {field}")
@@ -220,6 +232,7 @@ def main() -> int:
     parser.add_argument("--merchant-id", required=True)
     parser.add_argument("--operator", required=True)
     parser.add_argument("--output", required=True)
+    parser.add_argument("--screenshot", default="", help="Arquivo PNG da página, com campos editáveis mascarados; padrão: ao lado do relatório")
     parser.add_argument("--approve-by", default="", help="Responsável que aprovou a homologação após rever o relatório")
     parser.add_argument("--approve-file", action="store_true", help="Marca no mapa o canal/domínio atual após doctor aprovado")
     args = parser.parse_args()
@@ -264,6 +277,10 @@ def main() -> int:
                         report["passed"] = report["passed"] and report["identity_match"]
                     report["dom_signature"] = structural_signature(page, selectors, args.domain, args.item_id)
         finally:
+            screenshot_path = args.screenshot or str(Path(args.output).with_suffix(".png"))
+            from ifood.evidence import save_redacted_screenshot
+            if page is not None:
+                report["screenshot"] = save_redacted_screenshot(page, screenshot_path)
             page.close()
             browser.close()
     selectors_file_digest = None

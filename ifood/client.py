@@ -284,3 +284,40 @@ class IfoodClient:
             },
         )
 
+    def create_catalog_item(
+        self, *, item_id: str, product_id: str, category_id: str,
+        item_name: str, description: str, price_cents: int,
+        available: bool, external_code: str, merchant_id: str | None = None,
+    ) -> Any:
+        """Create a simple catalog item using the documented Catalog v2 PUT /items."""
+        target_id = self._resolve_merchant_id(merchant_id)
+        for label, value in (("item_id", item_id), ("product_id", product_id),
+                             ("category_id", category_id), ("external_code", external_code)):
+            if not str(value or "").strip():
+                raise ValueError(f"{label} obrigatório para criar item de catálogo.")
+        if price_cents < 0 or not item_name.strip():
+            raise ValueError("Nome e preço válido são obrigatórios para criar item.")
+        payload = {
+            "operation": "CREATE", "item_id": item_id, "category_id": category_id,
+            "item_name": item_name, "description": description,
+            "price_cents": price_cents, "available": bool(available),
+        }
+        self._require_write_capability("catalog_create", target_id, payload)
+        self.authorized_merchant(target_id)
+        body = {
+            "item": {
+                "id": item_id, "type": "DEFAULT", "categoryId": category_id,
+                "status": "AVAILABLE" if available else "UNAVAILABLE",
+                "price": {"value": round(price_cents / 100, 2)},
+                "externalCode": external_code,
+            },
+            "products": [{
+                "id": product_id, "name": item_name.strip(),
+                "description": description or "", "externalCode": external_code,
+            }],
+            "optionGroups": [], "options": [],
+        }
+        return self._request(
+            "PUT", f"/catalog/v2.0/merchants/{target_id}/items", body,
+        )
+
