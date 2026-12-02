@@ -228,8 +228,8 @@ def test_dashboard_bundle_renders_desktop_and_mobile_without_errors() -> None:
                 page.set_content(harness_html, wait_until="load")
                 page.wait_for_timeout(300)
                 body_text = page.locator("body").inner_text()
-                assert "Loja iFood / Sheets" in body_text, (body_text, errors)
-                assert "Alterações chegam pela planilha ou por pedidos à IA" in body_text
+                assert "Painel da padaria" in body_text, (body_text, errors)
+                assert "O Hermes recebe e executa as mudanças nos canais" in body_text
                 assert "prontidão das integrações" in body_text.lower()
                 assert "Anota AI API (export)" in body_text
                 assert "política de escrita" in body_text.lower()

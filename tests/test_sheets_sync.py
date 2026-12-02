@@ -377,6 +377,8 @@ def test_google_service_account_jwt_and_sheets_roundtrip(tmp_path: Path) -> None
     client = GoogleSheetsClient(cfg, transport=transport)
     tables = client.fetch_snapshot_tables()
     assert tables["Lojas"][1] == ["loja-a"]
+    assert any("Cardapio!A:K" in httpx.URL(url).params.get_list("ranges")
+               for _, url in captured)
     client.write_sync_feedback(audit_rows=[["2026-11-19", "PULL", "loja-a", "CATALOG", "IFOOD_API", "CONFIRMED", "OK", ""]])
     client.update_cells(sheet_name="Cardapio", updates=[(2, 2, "item-1"), (2, 4, "sem cebola")])
     assert any(":append" in url for _, url in captured)

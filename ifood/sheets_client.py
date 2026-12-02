@@ -168,7 +168,9 @@ class GoogleSheetsClient:
         if not spreadsheet_id:
             raise ValueError("IFOOD_LOJA_SHEETS_ID não configurado.")
         token = google_access_token(self.config, transport=self.transport)
-        ranges = ["Lojas!A1:P500", "Horarios!A1:F2000", "Cardapio!A1:K5000"]
+        # Open-ended A:K reads the full catalog. Google Sheets returns only populated
+        # rows, avoiding a silent truncation for stores with more than 5,000 items.
+        ranges = ["Lojas!A1:P500", "Horarios!A1:F2000", "Cardapio!A:K"]
         with httpx.Client(
             base_url=_SHEETS_API_BASE,
             transport=self.transport,

@@ -27,7 +27,6 @@ from ifood.sheets_parser import parse_sheet_snapshot
 from ifood.storage import SyncStorage
 from ifood.sync_engine import (
     SyncEngine,
-    TenantMismatchError,
     build_portal_session_overview,
 )
 
@@ -657,7 +656,7 @@ def test_playwright_updates_catalog_description_with_readback(tmp_path: Path, mo
 
 
 @pytest.mark.parametrize(("sync_mode", "expected_outcome", "expected_description"), [
-    ("REVIEW", "PENDING_REVIEW", "Pão de queijo com cebola"),
+    ("REVIEW", "PENDING_REVIEW", "Pão de queijo sem cebola"),
     ("AUTO_APPLY", "CONFIRMED", "Pão de queijo sem cebola"),
 ])
 def test_hermes_direct_description_command_updates_sheet_and_portal(
@@ -716,10 +715,22 @@ def test_hermes_direct_description_command_updates_sheet_and_portal(
         description="Pão de queijo sem cebola", tenant_key="padaria-a",
     ))
     assert result["ok"] is True, result
-    assert result["spreadsheet_updated"] is True
     assert result["result"]["outcome"] == expected_outcome
+    if sync_mode == "REVIEW":
+        assert result["spreadsheet_updated"] is False
+        assert FakeSheets.updates == []
+        assert FakeSheets.events == ["sync"]
+        confirmed = json.loads(hermes_tools.tool_confirm_proposal(
+            proposal_id=result["result"]["proposal_id"], tenant_key="padaria-a",
+        ))
+        assert confirmed["ok"] is True, confirmed
+        assert confirmed["data"]["execution"]["outcome"] == "CONFIRMED"
+        assert confirmed["data"]["spreadsheet_updated"] is True
+        assert FakeSheets.events == ["sync", "sheet_update"]
+    else:
+        assert result["spreadsheet_updated"] is True
+        assert FakeSheets.events == ["sync", "sheet_update"]
     assert FakeSheets.updates == [("Cardapio", 2, 4, "Pão de queijo sem cebola")]
-    assert FakeSheets.events == ["sheet_update", "sync"]
     assert _MockPortalHandler.state["description"] == expected_description
     if sync_mode == "AUTO_APPLY":
         events = SyncStorage(cfg.db_path).list_audit_events("padaria-a", limit=20)
@@ -1189,17 +1200,13 @@ def test_playwright_rate_limit_blocks_second_attempt(tmp_path: Path, mock_portal
     assert _MockPortalHandler.state["prep_time_minutes"] == "20"
 
 
-def test_playwright_proposal_isolated_across_tenants_and_overview_exposes_sessions(
+def test_single_bakery_playwright_overview_exposes_sessions(
     tmp_path: Path, mock_portal: str
 ) -> None:
-    """7. isolamento: proposta de padaria-a não pode ser confirmada com padaria-b
-    + estado de sessão visível no overview por padaria × canal.
-    """
-    tenants = {
+    """A single-bakery installation still exposes channel session state."""
+    cfg = _make_playwright_config(tmp_path, tenants={
         "padaria-a": TenantConfig(tenant_key="padaria-a", sheet_id="sheet-a"),
-        "padaria-b": TenantConfig(tenant_key="padaria-b", sheet_id="sheet-b"),
-    }
-    cfg = _make_playwright_config(tmp_path, tenants=tenants)
+    })
     storage = SyncStorage(cfg.db_path)
     engine = SyncEngine(cfg, storage=storage)
 
@@ -1235,20 +1242,6 @@ def test_playwright_proposal_isolated_across_tenants_and_overview_exposes_sessio
     proposal_id = planned["results"][0]["proposal_id"]
     assert proposal_id is not None
 
-    with pytest.raises(TenantMismatchError, match="padaria-b"):
-        engine.confirm_proposal(
-            proposal_id=proposal_id,
-            actor_id="operator",
-            tenant_key="padaria-b",
-            write_back=False,
-        )
-
-    assert _MockPortalHandler.state["price_brl"] == "29.90"
-    prop_after = storage.get_proposal(proposal_id, tenant_key="padaria-a")
-    assert prop_after is not None
-    assert prop_after["status"] == "PENDING"
-
     overview = asyncio.run(plugin_api.sync_overview(tenant_key="padaria-a", cfg=cfg))
     assert overview["portal_sessions"]["padaria-a"]["IFOOD"]["state"] == "OK"
-    assert overview["portal_sessions"]["padaria-b"]["IFOOD"]["state"] == "NÃO CONFIGURADO"
     assert overview["portal_sessions"]["padaria-a"]["99FOOD"]["state"] == "NÃO CONFIGURADO"

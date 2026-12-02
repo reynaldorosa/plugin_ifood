@@ -175,6 +175,9 @@ function IfoodStorePage() {
     (0, hermesReact_1.useEffect)(() => {
         void (0, api_1.fetchTenants)()
             .then(async (items) => {
+            if (items.length > 1) {
+                throw new Error('Esta instalação atende uma padaria. Configure um painel separado para cada padaria.');
+            }
             setTenants(items);
             const first = items[0]?.tenant_key || 'default';
             setTenant(first);
@@ -238,20 +241,14 @@ function IfoodStorePage() {
     return (hermesReact_1.React.createElement("main", { className: "ifood-sync-root" },
         hermesReact_1.React.createElement("header", { className: "ifood-header" },
             hermesReact_1.React.createElement("div", { className: "ifood-header-copy" },
-                hermesReact_1.React.createElement("div", { className: "ifood-eyebrow" }, "Hermes \u00B7 opera\u00E7\u00E3o de lojas"),
-                hermesReact_1.React.createElement("h1", null, "Loja iFood / Sheets"),
-                hermesReact_1.React.createElement("p", { className: "ifood-subtitle" }, "Altera\u00E7\u00F5es chegam pela planilha ou por pedidos \u00E0 IA. A IA executa nos canais e este painel acompanha resultados e auditoria.")),
+                hermesReact_1.React.createElement("div", { className: "ifood-eyebrow" }, "Hermes \u00B7 opera\u00E7\u00E3o da padaria"),
+                hermesReact_1.React.createElement("h1", null, "Painel da padaria"),
+                hermesReact_1.React.createElement("p", { className: "ifood-subtitle" }, "O Hermes recebe e executa as mudan\u00E7as nos canais. A planilha serve como refer\u00EAncia e registra os IDs dos itens. Este painel acompanha execu\u00E7\u00F5es, revis\u00F5es e auditoria.")),
             hermesReact_1.React.createElement("div", { className: "ifood-header-actions" },
-                tenants.length > 1 ? (hermesReact_1.React.createElement("select", { className: "ifood-select", "aria-label": "Selecionar padaria", value: tenant, onChange: (e) => {
-                        setTenant(e.target.value);
-                        setOv(null);
-                        void load(e.target.value);
-                    } }, tenants.map((t) => (hermesReact_1.React.createElement("option", { key: t.tenant_key, value: t.tenant_key },
+                hermesReact_1.React.createElement("span", { className: "ifood-control-chip" },
                     "Padaria: ",
-                    t.tenant_key))))) : (hermesReact_1.React.createElement("span", { className: "ifood-control-chip" },
-                    "Padaria: ",
-                    tenant || tenants[0]?.tenant_key || 'default')),
-                hermesReact_1.React.createElement("span", { className: "ifood-policy-chip" }, policy === 'AUTO_APPLY' ? 'AUTO_APPLY · a planilha aplica' : 'REVIEW · acesso restrito ao operador'),
+                    tenant || tenants[0]?.tenant_key || 'default'),
+                hermesReact_1.React.createElement("span", { className: "ifood-policy-chip" }, policy === 'AUTO_APPLY' ? 'AUTO_APPLY · Hermes executa' : 'REVIEW · aprovação do operador'),
                 hermesReact_1.React.createElement("button", { type: "button", className: "ifood-btn", disabled: loading, onClick: () => void load(tenant) }, "Atualizar"))),
         hermesReact_1.React.createElement("nav", { className: "ifood-tabs", "aria-label": "Se\u00E7\u00F5es do painel" }, tabs.map(([id, label]) => (hermesReact_1.React.createElement("button", { key: id, type: "button", "aria-current": tab === id ? 'page' : undefined, className: tab === id ? 'ifood-tab is-active' : 'ifood-tab', onClick: () => setTab(id) }, label)))),
         hermesReact_1.React.createElement("div", { className: "ifood-body" },
@@ -268,9 +265,9 @@ function IfoodStorePage() {
                     hermesReact_1.React.createElement("strong", { className: "ifood-summary-value" }, uncertain.length),
                     hermesReact_1.React.createElement("small", { className: "ifood-summary-hint" }, "exigem reconcilia\u00E7\u00E3o")),
                 hermesReact_1.React.createElement("div", { className: "ifood-summary-card" },
-                    hermesReact_1.React.createElement("span", { className: "ifood-summary-label" }, "Lojas"),
-                    hermesReact_1.React.createElement("strong", { className: "ifood-summary-value" }, tenants.length || 1),
-                    hermesReact_1.React.createElement("small", { className: "ifood-summary-hint" }, "isoladas por tenant")),
+                    hermesReact_1.React.createElement("span", { className: "ifood-summary-label" }, "Padarias neste painel"),
+                    hermesReact_1.React.createElement("strong", { className: "ifood-summary-value" }, "1"),
+                    hermesReact_1.React.createElement("small", { className: "ifood-summary-hint" }, "uma instala\u00E7\u00E3o por padaria")),
                 hermesReact_1.React.createElement("div", { className: "ifood-summary-card" },
                     hermesReact_1.React.createElement("span", { className: "ifood-summary-label" }, "Auditoria"),
                     hermesReact_1.React.createElement("strong", { className: "ifood-summary-value" }, events.length),

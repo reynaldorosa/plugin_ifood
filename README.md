@@ -77,16 +77,21 @@ Kill switches imediatos: `IFOOD_LOJA_PLAYWRIGHT_DISABLED_CHANNELS=IFOOD` e `IFOO
 
 Sem API e sem adaptador real validado, faça a alteração manualmente no Portal do Parceiro. Uma proposta com `Estado Atual` nulo não representa um diff verificado e não pode ser aprovada para escrita.
 
-Variáveis que o código reconhece para a futura integração do navegador:
+Variáveis para conectar o executor ao navegador local:
 
 ```text
-IFOOD_LOJA_PLAYWRIGHT_CDP_URL       # somente endpoint local de depuração
-IFOOD_LOJA_PLAYWRIGHT_USER_DATA_DIR # perfil local dedicado e previamente autenticado
+IFOOD_LOJA_PLAYWRIGHT_CDP_URL       # endpoint CDP local explícito
+BROWSER_CDP_URL                     # fallback para o endpoint configurado no navegador do Hermes
+IFOOD_LOJA_PLAYWRIGHT_USER_DATA_DIR # perfil persistente dedicado, separado por loja/canal
 IFOOD_LOJA_PLAYWRIGHT_HEADLESS       # o código usa true por padrão
 IFOOD_LOJA_ALLOWED_PORTAL_DOMAINS   # allowlist; padrão definido em ifood/config.py
 ```
 
-O plugin não herda automaticamente cookies da janela normal do Chrome. A autenticação inicial precisa ocorrer manualmente no perfil dedicado ou na sessão CDP que será reutilizada. Se o portal redirecionar para login, o código retorna `LOGIN_REQUIRED`; o fluxo atual não mantém uma tela interativa de login dentro do plugin.
+O plugin pode compartilhar a sessão do navegador do Hermes quando `BROWSER_CDP_URL` aponta para um Chromium dedicado acessível por loopback. O Hermes controla a sessão interativa; o executor do plugin conecta por CDP, abre uma aba para a operação e fecha somente essa aba. O endpoint CDP é validado e URLs fora de `localhost`/loopback são recusadas. Se o Hermes estiver usando um navegador em nuvem, este caminho não se aplica.
+
+Para manter perfis separados por loja/canal, use `IFOOD_LOJA_PLAYWRIGHT_USER_DATA_DIR` e deixe CDP sem configuração. Quando o executor usa o CDP do Hermes, ele compartilha o contexto/perfil desse navegador. Em ambos os modos, a autenticação inicial é manual. Se o portal pedir login, 2FA ou CAPTCHA, a escrita para e exige ação do operador.
+
+O doctor aceita o mesmo endpoint automaticamente: configure `BROWSER_CDP_URL` no ambiente do processo Hermes ou passe `--cdp-url`. Use `portal doctor --discover` durante a sessão já autenticada para listar candidatos; aprovação por canal/domínio e seletores reais continuam necessários antes de liberar qualquer escrita.
 
 Em modo `API_FIRST`, falhas de autorização 401/403 na API podem usar Playwright quando o portal e o domínio estiverem validados. O executor também aceita `ANOTA_AI`, com perfil isolado por padaria, loja e canal.
 

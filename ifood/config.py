@@ -173,7 +173,7 @@ def load_tenants_config(
 
 @dataclass(frozen=True)
 class Config:
-    """Configuração imutável do plugin, mantendo compatibilidade posicional do piloto."""
+    """Configuração imutável de uma instalação dedicada a uma única padaria."""
 
     enabled: bool
     operator_ids: frozenset[str]
@@ -311,7 +311,7 @@ class Config:
             default_sheet_id=sheets_id,
             default_merchant_id=merchant_id,
         )
-        return cls(
+        config = cls(
             enabled=os.getenv("IFOOD_LOJA_ENABLED", "false").strip().lower() in {"1", "true", "yes"},
             operator_ids=frozenset(
                 x.strip() for x in os.getenv("IFOOD_LOJA_OPERATORS", "").split(",") if x.strip()
@@ -336,7 +336,10 @@ class Config:
             default_sync_mode=sync_mode,
             default_execution_mode=exec_mode,
             max_price_change_pct=max_pct,
-            playwright_cdp_url=os.getenv("IFOOD_LOJA_PLAYWRIGHT_CDP_URL", "").strip(),
+            playwright_cdp_url=(
+                os.getenv("IFOOD_LOJA_PLAYWRIGHT_CDP_URL", "").strip()
+                or os.getenv("BROWSER_CDP_URL", "").strip()
+            ),
             playwright_user_data_dir=os.getenv(
                 "IFOOD_LOJA_PLAYWRIGHT_USER_DATA_DIR", ""
             ).strip(),
@@ -362,3 +365,8 @@ class Config:
                 "IFOOD_LOJA_ANOTA_AI_API_BASE", "https://api-parceiros.anota.ai"
             ).strip().rstrip("/"),
         )
+        if len(config.tenants) != 1:
+            raise ValueError(
+                "Esta instalação atende uma única padaria. Use um painel e uma instalação separados por padaria."
+            )
+        return config

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import sqlite3
 import time
 from dataclasses import replace
 
@@ -88,7 +87,7 @@ def test_auto_write_budget_is_scoped_and_limits_batch(tmp_path):
     assert not storage.claim_auto_write_budget("padaria-b", "store", 1, 3)
 
 
-def test_engine_preserves_item_during_grace_then_proposes_unavailable(tmp_path):
+def test_missing_sheet_item_never_proposes_pause_or_delete(tmp_path):
     cfg = _config(tmp_path)
     storage = SyncStorage(cfg.db_path)
     stores = [{"store_key": "store", "channel": "IFOOD", "merchant_id": "merchant-1",
@@ -105,22 +104,14 @@ def test_engine_preserves_item_during_grace_then_proposes_unavailable(tmp_path):
     engine._observe_current = lambda **kwargs: (previous, True)
     absent = parse_sheet_snapshot(stores_rows=stores, hours_rows=[], catalog_rows=[],
                                   tenant_key="padaria-a")
-    waiting = engine.process_snapshot(snapshot=absent, tenant_key="padaria-a",
-                                      trigger_source="TEST", actor_id="operator", write_back=False)
-    assert waiting["results"][0]["outcome"] == "NO_CHANGES"
-    assert storage.list_notifications("padaria-a")[0]["event_type"] == "REMOVAL_GRACE"
-    with sqlite3.connect(cfg.db_path) as conn:
-        conn.execute("UPDATE catalog_removal_grace SET first_missing_epoch=?", (time.time() - 1801,))
-    due = engine.process_snapshot(snapshot=absent, tenant_key="padaria-a",
-                                  trigger_source="TEST", actor_id="operator", write_back=False)
-    proposal_id = due["results"][0]["proposal_id"]
-    assert proposal_id
-    proposal = storage.get_proposal(proposal_id, tenant_key="padaria-a")
-    assert proposal["proposed"][0]["available"] is False
-    assert proposal["status"] in {"PENDING", "BLOCKED"}
+    result = engine.process_snapshot(snapshot=absent, tenant_key="padaria-a",
+                                     trigger_source="TEST", actor_id="operator", write_back=False)
+    assert result["results"][0]["outcome"] == "NO_CHANGES"
+    assert storage.list_proposals("padaria-a") == []
+    assert storage.list_notifications("padaria-a") == []
 
 
-def test_deleted_sheet_row_never_auto_applies_after_grace(tmp_path):
+def test_deleted_sheet_row_never_auto_applies(tmp_path):
     cfg = replace(_config(tmp_path), default_sync_mode="AUTO_APPLY",
                   write_capabilities=frozenset({"catalog_availability"}),
                   tenants={"padaria-a": TenantConfig("padaria-a", stores={
@@ -141,15 +132,11 @@ def test_deleted_sheet_row_never_auto_applies_after_grace(tmp_path):
     engine._select_backend = lambda *args: (BackendUsed.PLAYWRIGHT, None)
     engine._observe_current = lambda **kwargs: (previous, True)
     engine._execute_write = lambda **kwargs: pytest.fail("Exclusão automática tentou escrever")
-    engine.process_snapshot(snapshot=absent, tenant_key="padaria-a",
-                            trigger_source="TEST", actor_id="operator", write_back=False)
-    with sqlite3.connect(cfg.db_path) as conn:
-        conn.execute("UPDATE catalog_removal_grace SET first_missing_epoch=?", (time.time() - 1801,))
-    due = engine.process_snapshot(snapshot=absent, tenant_key="padaria-a",
-                                  trigger_source="TEST", actor_id="operator", write_back=False)
-    assert due["results"][0]["outcome"] == "BLOCKED_GUARDRAIL"
-    assert "confirmação explícita" in due["results"][0]["message"]
-    assert storage.get_snapshot("store", "CATALOG", tenant_key="padaria-a")["last_state"] == previous
+    result = engine.process_snapshot(snapshot=absent, tenant_key="padaria-a",
+                                     trigger_source="TEST", actor_id="operator", write_back=False)
+    assert result["results"][0]["outcome"] == "NO_CHANGES"
+    assert storage.list_proposals("padaria-a") == []
+    assert storage.list_notifications("padaria-a") == []
 
 
 def test_telegram_uses_tenant_chat_and_retries_failed_event(tmp_path, monkeypatch):

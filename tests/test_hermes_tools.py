@@ -132,12 +132,18 @@ def test_update_catalog_item_handles_short_row_and_reports_spreadsheet_updated(t
         def update_cells(self, *, sheet_name: str, updates: list) -> None:
             updates_made.append((sheet_name, updates))
 
+    outcomes = ["NO_CHANGES", "NO_CHANGES", "PENDING_REVIEW"]
+    processed_item_ids: list[list[str]] = []
+
     class _FakeEngine:
         def __init__(self, _cfg, storage=None):
             pass
 
-        def process_snapshot(self, **_kwargs):
-            return {"results": [{"domain": "CATALOG", "outcome": "NO_CHANGES"}]}
+        def process_snapshot(self, **kwargs):
+            assert updates_made == []  # never write the reference sheet before the channel result
+            snapshot = kwargs["snapshot"]
+            processed_item_ids.append([item.item_id for item in snapshot.stores["loja-1"].catalog_items])
+            return {"results": [{"domain": "CATALOG", "outcome": outcomes.pop(0)}]}
 
     monkeypatch.setattr(hermes_tools, "GoogleSheetsClient", _FakeSheets)
     monkeypatch.setattr(hermes_tools, "SyncEngine", _FakeEngine)
@@ -158,3 +164,13 @@ def test_update_catalog_item_handles_short_row_and_reports_spreadsheet_updated(t
     assert res2["ok"] is True
     assert res2["spreadsheet_updated"] is False
     assert updates_made == []
+
+    # A review proposal does not write the sheet while channel approval is pending.
+    updates_made.clear()
+    res3 = json.loads(hermes_tools.tool_update_catalog_item(
+        store_key="loja-1", item_id="pao-1", description="A confirmar",
+    ))
+    assert res3["ok"] is True
+    assert res3["spreadsheet_updated"] is False
+    assert updates_made == []
+    assert processed_item_ids == [["pao-1"], ["pao-1"], ["pao-1"]]

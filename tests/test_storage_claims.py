@@ -405,7 +405,7 @@ def test_legacy_database_migration_preserves_rows_and_sets_default_tenant(tmp_pa
     assert "idx_proposals_tenant_store_domain" in index_names
 
 
-def test_multi_bakery_tenants_config_loaded_from_json_file(monkeypatch, tmp_path: Path) -> None:
+def test_installation_rejects_multiple_bakeries_and_loads_one(monkeypatch, tmp_path: Path) -> None:
     tenants_payload = {
         "padaria-a": {
             "sheet_id": "sheet-padaria-a",
@@ -425,14 +425,17 @@ def test_multi_bakery_tenants_config_loaded_from_json_file(monkeypatch, tmp_path
 
     monkeypatch.setenv("IFOOD_LOJA_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("IFOOD_LOJA_TENANTS_FILE", str(tenants_file))
-    config = Config.from_env()
+    with pytest.raises(ValueError, match="uma única padaria"):
+        Config.from_env()
 
-    assert set(config.tenants.keys()) == {"padaria-a", "padaria-b"}
+    tenants_payload.pop("padaria-b")
+    tenants_file.write_text(json.dumps(tenants_payload), encoding="utf-8")
+    config = Config.from_env()
+    assert set(config.tenants) == {"padaria-a"}
     assert config.get_tenant("padaria-a").sheet_id == "sheet-padaria-a"
     assert config.tenants["padaria-a"]["stores"]["loja-centro"]["merchant_id"] == (
         "550e8400-e29b-41d4-a716-446655440000"
     )
-    assert config.get_tenant("padaria-b").sheet_id == "sheet-padaria-b"
 
     # Rejects secrets inside tenants JSON file
     bad_file = tmp_path / "tenants-with-secret.json"

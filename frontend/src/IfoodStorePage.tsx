@@ -181,6 +181,9 @@ export function IfoodStorePage() {
   useEffect(() => {
     void fetchTenants()
       .then(async (items) => {
+        if (items.length > 1) {
+          throw new Error('Esta instalação atende uma padaria. Configure um painel separado para cada padaria.');
+        }
         setTenants(items);
         const first = items[0]?.tenant_key || 'default';
         setTenant(first);
@@ -248,35 +251,16 @@ export function IfoodStorePage() {
     <main className="ifood-sync-root">
       <header className="ifood-header">
         <div className="ifood-header-copy">
-          <div className="ifood-eyebrow">Hermes · operação de lojas</div>
-          <h1>Loja iFood / Sheets</h1>
+          <div className="ifood-eyebrow">Hermes · operação da padaria</div>
+          <h1>Painel da padaria</h1>
           <p className="ifood-subtitle">
-            Alterações chegam pela planilha ou por pedidos à IA. A IA executa nos canais e este painel acompanha resultados e auditoria.
+            O Hermes recebe e executa as mudanças nos canais. A planilha serve como referência e registra os IDs dos itens. Este painel acompanha execuções, revisões e auditoria.
           </p>
         </div>
         <div className="ifood-header-actions">
-          {tenants.length > 1 ? (
-            <select
-              className="ifood-select"
-              aria-label="Selecionar padaria"
-              value={tenant}
-              onChange={(e) => {
-                setTenant(e.target.value);
-                setOv(null);
-                void load(e.target.value);
-              }}
-            >
-              {tenants.map((t) => (
-                <option key={t.tenant_key} value={t.tenant_key}>
-                  Padaria: {t.tenant_key}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <span className="ifood-control-chip">Padaria: {tenant || tenants[0]?.tenant_key || 'default'}</span>
-          )}
+          <span className="ifood-control-chip">Padaria: {tenant || tenants[0]?.tenant_key || 'default'}</span>
           <span className="ifood-policy-chip">
-            {policy === 'AUTO_APPLY' ? 'AUTO_APPLY · a planilha aplica' : 'REVIEW · acesso restrito ao operador'}
+            {policy === 'AUTO_APPLY' ? 'AUTO_APPLY · Hermes executa' : 'REVIEW · aprovação do operador'}
           </span>
           <button
             type="button"
@@ -328,9 +312,9 @@ export function IfoodStorePage() {
             <small className="ifood-summary-hint">exigem reconciliação</small>
           </div>
           <div className="ifood-summary-card">
-            <span className="ifood-summary-label">Lojas</span>
-            <strong className="ifood-summary-value">{tenants.length || 1}</strong>
-            <small className="ifood-summary-hint">isoladas por tenant</small>
+            <span className="ifood-summary-label">Padarias neste painel</span>
+            <strong className="ifood-summary-value">1</strong>
+            <small className="ifood-summary-hint">uma instalação por padaria</small>
           </div>
           <div className="ifood-summary-card">
             <span className="ifood-summary-label">Auditoria</span>

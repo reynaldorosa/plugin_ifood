@@ -1087,30 +1087,6 @@ class SyncEngine:
                 last_snap = self.storage.get_snapshot(
                     store_key, domain.value, tenant_key=resolved_tenant
                 )
-                removal_due: list[str] = []
-                if domain == ChangeDomain.CATALOG and isinstance(proposed_payload, list) and last_snap:
-                    previous_items = last_snap["last_state"] if isinstance(last_snap["last_state"], list) else []
-                    waiting, due, new_missing = self.storage.review_catalog_removals(
-                        resolved_tenant, store_key, previous_items, proposed_payload
-                    )
-                    removal_due = due
-                    for item_id in new_missing:
-                        notify_event(
-                            self.config, self.storage, resolved_tenant,
-                            f"removal:{store_key}:{item_id}:{snapshot.snapshot_hash}",
-                            "REMOVAL_GRACE",
-                            f"{store_key}: item {item_id} ausente da planilha. Carência de 30 minutos iniciada; confirmação explícita será exigida.",
-                        )
-                    previous_by_id = {str(item["item_id"]): item for item in previous_items
-                                      if isinstance(item, dict) and item.get("item_id")}
-                    for item_id in waiting:
-                        proposed_payload.append(dict(previous_by_id[item_id]))
-                    for item_id in due:
-                        pending_removal = dict(previous_by_id[item_id])
-                        pending_removal["available"] = False
-                        proposed_payload.append(pending_removal)
-                    proposed_payload.sort(key=lambda item: item["item_id"])
-                    proposed_hash = canonical_digest(proposed_payload)
                 backend, backend_reason = self._select_backend(store, domain, proposed_payload)
                 current_state, live_observed = self._observe_current(
                     store=store,
@@ -1305,11 +1281,6 @@ class SyncEngine:
                     not required_caps or not required_caps.issubset(verified_caps)
                 ):
                     warnings.append("Capacidade da loja/canal não verificada para esta escrita.")
-                if removal_due:
-                    warnings.append(
-                        "Linha removida da planilha após carência de 30 minutos; confirmação explícita obrigatória: "
-                        + ", ".join(removal_due)
-                    )
                 diff = self._compute_diff(domain, current_state, proposed_payload)
 
                 # Política REVIEW obrigatória: origens externas não aprovam escritas.

@@ -144,12 +144,34 @@ def tool_confirm_proposal(
         return json.dumps(auth_or_err, ensure_ascii=False)
     engine = SyncEngine(cfg)
     try:
+        storage = SyncStorage(cfg.db_path)
+        proposal = storage.get_proposal(proposal_id, tenant_key=tenant_key)
         res = engine.confirm_proposal(
             proposal_id=proposal_id,
             actor_id=str(auth_or_err),
             tenant_key=tenant_key,
             override_guardrail=override_guardrail,
+            write_back=False,
         )
+        sheet_updated = False
+        sheet_warning = None
+        if (
+            proposal
+            and proposal.get("trigger_source") == "HERMES_DIRECT_COMMAND"
+            and proposal.get("domain") == ChangeDomain.CATALOG.value
+            and (res.get("execution") or {}).get("outcome") == "CONFIRMED"
+        ):
+            try:
+                sheet_updated = _write_back_confirmed_catalog(
+                    cfg, tenant_key, proposal["store_key"], proposal["proposed"]
+                )
+            except Exception as exc:
+                # The channel is already confirmed. Report the mirror failure without
+                # making Hermes retry an operation that must not be executed twice.
+                sheet_warning = f"Canal confirmado; write-back da planilha falhou ({type(exc).__name__})."
+        res["spreadsheet_updated"] = sheet_updated
+        if sheet_warning:
+            res["spreadsheet_writeback_warning"] = sheet_warning
         return json.dumps({"ok": True, "data": res}, ensure_ascii=False)
     except Exception as exc:
         return json.dumps({"ok": False, "error": _safe_error(exc)}, ensure_ascii=False)
@@ -203,6 +225,51 @@ def _normalized_header(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "_", plain.strip().lower()).strip("_")
 
 
+def _write_back_confirmed_catalog(
+    cfg: Config, tenant_key: str, store_key: str, proposed_items: list[dict[str, Any]],
+) -> bool:
+    """Mirror confirmed Hermes catalog fields into the reference sheet after read-back."""
+    tenant = cfg.get_tenant(tenant_key)
+    tenant_cfg = replace(cfg, sheets_spreadsheet_id=tenant.sheet_id)
+    if not is_sheets_api_configured(tenant_cfg):
+        return False
+    sheets = GoogleSheetsClient(tenant_cfg)
+    rows = sheets.fetch_snapshot_tables()["Cardapio"]
+    if not rows or not isinstance(rows[0], list):
+        raise ValueError("A aba Cardapio não possui cabeçalho válido para write-back.")
+    headers = [_normalized_header(cell) for cell in rows[0]]
+    store_col = next((headers.index(key) for key in ("store_key", "chave_loja", "loja_key", "codigo_loja", "store") if key in headers), None)
+    item_col = next((headers.index(key) for key in ("item_id", "id_item", "external_code", "sku", "codigo_item") if key in headers), None)
+    if store_col is None or item_col is None:
+        raise ValueError("A aba Cardapio precisa de store_key e item_id para write-back.")
+    updates: list[tuple[int, int, Any]] = []
+    for item in proposed_items:
+        item_id = str(item.get("item_id") or "")
+        matches = [(idx, row) for idx, row in enumerate(rows[1:], start=2)
+                   if len(row) > max(store_col, item_col)
+                   and str(row[store_col]).strip() == store_key
+                   and str(row[item_col]).strip() == item_id]
+        if len(matches) != 1:
+            raise ValueError(f"Item {item_id} em {store_key} precisa aparecer uma vez para write-back.")
+        row_number, row = matches[0]
+        for aliases, key, value in (
+            (("price_brl", "preco_brl", "preco", "price", "valor"), "price_cents", f"{int(item['price_cents']) / 100:.2f}" if item.get("price_cents") is not None else None),
+            (("available", "disponivel", "ativo", "status"), "available", "SIM" if item.get("available") is True else "NAO" if item.get("available") is False else None),
+            (("description", "descricao"), "description", item.get("description")),
+        ):
+            if key not in item or value is None:
+                continue
+            column = next((headers.index(alias) for alias in aliases if alias in headers), None)
+            if column is None:
+                continue
+            old = str(row[column]).strip() if len(row) > column else ""
+            if old != str(value):
+                updates.append((row_number, column + 1, value))
+    if updates:
+        sheets.update_cells(sheet_name="Cardapio", updates=updates)
+    return bool(updates)
+
+
 def tool_update_catalog_item(
     store_key: str,
     item_id: str,
@@ -230,7 +297,9 @@ def tool_update_catalog_item(
             raise ValueError("Planilha Google Sheets não configurada para este tenant.")
         sheets = GoogleSheetsClient(tenant_cfg)
         tables = sheets.fetch_snapshot_tables()
-        rows = tables["Cardapio"]
+        # Keep fetched reference data immutable. Build the desired command payload
+        # in a copy; only persist cells after channel confirmation/read-back.
+        rows = [list(row) for row in tables["Cardapio"]]
         if not rows or not isinstance(rows[0], list):
             raise ValueError("A aba Cardapio não possui cabeçalho válido.")
         headers = [_normalized_header(cell) for cell in rows[0]]
@@ -281,20 +350,16 @@ def tool_update_catalog_item(
         )
         if store_key not in snapshot.stores:
             raise ValueError(f"Loja {store_key} não encontrada na aba Lojas.")
-        # Este comando altera apenas o cardápio da loja escolhida; a lista completa
-        # de itens continua presente para evitar que outros itens sejam interpretados como remoção.
+        # Um comando Hermes deve envolver somente o item solicitado. Ausência de
+        # qualquer outro item nunca é interpretada como exclusão.
         target = snapshot.stores[store_key]
         target.shifts = []
         target.store.prep_time_minutes = None
         target.store.status_action = None
+        target.catalog_items = [item for item in target.catalog_items if item.item_id == item_id]
+        if not target.catalog_items:
+            raise ValueError(f"Item {item_id} em {store_key} não foi encontrado no snapshot interpretado.")
         snapshot.stores = {store_key: target}
-
-        # A planilha é atualizada primeiro: ela continua sendo a fonte da verdade.
-        if changed:
-            sheets.update_cells(sheet_name="Cardapio", updates=[
-                (sheet_row, column + 1, value) for column, value in changed
-            ])
-            sheet_updated = True
 
         engine = SyncEngine(cfg, storage=SyncStorage(cfg.db_path))
         result = engine.process_snapshot(
@@ -305,10 +370,20 @@ def tool_update_catalog_item(
         catalog_result = next((entry for entry in result["results"]
                                if entry.get("domain") == "CATALOG"), None)
         if catalog_result is None:
-            raise ValueError("A alteração foi registrada na planilha, mas o sincronizador não gerou resultado de cardápio.")
+            raise ValueError("O sincronizador não gerou resultado para o item solicitado.")
+        sheet_warning = None
+        if changed and catalog_result.get("outcome") in {"CONFIRMED", "NO_CHANGES"}:
+            try:
+                sheets.update_cells(sheet_name="Cardapio", updates=[
+                    (sheet_row, column + 1, value) for column, value in changed
+                ])
+                sheet_updated = True
+            except Exception as exc:
+                sheet_warning = f"Canal confirmado; write-back da planilha falhou ({type(exc).__name__})."
         return json.dumps({
             "ok": True,
             "spreadsheet_updated": sheet_updated,
+            "spreadsheet_writeback_warning": sheet_warning,
             "store_key": store_key,
             "item_id": item_id,
             "result": catalog_result,

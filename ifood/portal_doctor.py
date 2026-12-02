@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 from dataclasses import fields
 from datetime import UTC, datetime
@@ -206,7 +207,14 @@ def main() -> int:
     parser.add_argument("--domain", required=True, choices=tuple(DOMAIN_FIELDS))
     parser.add_argument("--discover", action="store_true", help="Inspeciona candidatos sem exigir seletores mapeados")
     parser.add_argument("--selectors-file", default="")
-    parser.add_argument("--cdp-url", required=True)
+    parser.add_argument(
+        "--cdp-url",
+        default=(
+            os.getenv("IFOOD_LOJA_PLAYWRIGHT_CDP_URL", "").strip()
+            or os.getenv("BROWSER_CDP_URL", "").strip()
+        ),
+        help="CDP local; padrão: IFOOD_LOJA_PLAYWRIGHT_CDP_URL ou BROWSER_CDP_URL",
+    )
     parser.add_argument("--portal-url", required=True)
     parser.add_argument("--item-id", default="")
     parser.add_argument("--merchant-id", required=True)
@@ -215,6 +223,8 @@ def main() -> int:
     parser.add_argument("--approve-by", default="", help="Responsável que aprovou a homologação após rever o relatório")
     parser.add_argument("--approve-file", action="store_true", help="Marca no mapa o canal/domínio atual após doctor aprovado")
     args = parser.parse_args()
+    if not args.cdp_url:
+        parser.error("informe --cdp-url ou configure BROWSER_CDP_URL no Hermes")
     cdp = validate_cdp_url(args.cdp_url)
     if args.discover:
         selectors = PortalChannelSelectors(
